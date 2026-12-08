@@ -45,9 +45,11 @@ export interface GuardianActionContext {
 }
 
 /** Build the clients for the guardian's direct calls from the GUARDIAN key (never the owner's key).
+ *  The veto and the evacuation check on-chain that the key is the target account's guardian and refuse when it is
+ *  the target account's owner; a key that owns OTHER accounts may guard this one.
  *  @param params.guardianKey - the guardian's private key (kept in memory only; never logged)
- *  @param params.ownerKey - optional owner key: when it equals the guardian key the call is refused, because these
- *    tools exist for a guardian that is a different key from the owner */
+ *  @param params.ownerKey - optional: the owner key of the account to be guarded, when the caller knows it; when it
+ *    equals the guardian key the call is refused at once */
 export function createGuardianContext(params: {
   chain: SupportedChainName;
   guardianKey: `0x${string}`;
@@ -97,6 +99,27 @@ function requireGuardian(rails: Guardrails, guardian: `0x${string}`, account: `0
   }
 }
 
+/** Refuse when the signing key is the owner of the TARGET account (a guardian action by the owner key protects
+ *  nothing). A key that owns other accounts may still guard this one. The owner is read from the GuardianModule;
+ *  when it cannot be read the contract's own guardian check (above) decides. */
+async function refuseTargetOwner(
+  publicClient: PublicClient<Transport, Chain>, guardianModule: `0x${string}`, account: `0x${string}`, signer: `0x${string}`,
+): Promise<void> {
+  let owner: `0x${string}` | undefined;
+  try {
+    owner = await publicClient.readContract({ address: guardianModule, abi: GuardianModuleAbi, functionName: 'getOwner', args: [account] }) as `0x${string}`;
+  } catch {
+    owner = undefined;
+  }
+  if (owner && /^0x[0-9a-fA-F]{40}$/.test(owner) && getAddress(owner) === getAddress(signer)) {
+    throw new AzethError(
+      `The guardian key is the owner key of ${account}. Guardian actions must be signed by a separate guardian key; an account whose guardian is its owner is unprotected. Nothing was sent.`,
+      'UNAUTHORIZED',
+      { account, signer },
+    );
+  }
+}
+
 /** Result of a veto. */
 export interface VetoResult {
   txHash: Hash;
@@ -112,6 +135,7 @@ export interface VetoResult {
 export async function vetoGuardrailChange(ctx: GuardianActionContext, account: `0x${string}`): Promise<VetoResult> {
   const guardian = ctx.guardianWallet.account.address;
   requireGuardian(await readGuardrails(ctx.publicClient, ctx.guardianModule, account), guardian, account);
+  await refuseTargetOwner(ctx.publicClient, ctx.guardianModule, account, guardian);
   const pending = await ctx.publicClient.readContract({
     address: ctx.guardianModule, abi: GuardianModuleAbi, functionName: 'getPendingChange', args: [account],
   }) as { changeHash: Hex; executeAfter: bigint; exists: boolean };
@@ -157,6 +181,7 @@ export async function guardianEvacuate(
   const guardian = ctx.guardianWallet.account.address;
   const rails = await readGuardrails(ctx.publicClient, ctx.guardianModule, account);
   requireGuardian(rails, guardian, account);
+  await refuseTargetOwner(ctx.publicClient, ctx.guardianModule, account, guardian);
   if (rails.emergencyWithdrawTo === zeroAddress || getAddress(rails.emergencyWithdrawTo) === getAddress(account)) {
     throw new AzethError(
       'The account has no usable emergency address (unset or the account itself); evacuation is refused by the contract. Nothing was sent.',

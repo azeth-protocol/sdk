@@ -183,3 +183,35 @@ describe('getPendingGuardrailChanges (watcher)', () => {
     expect(pc.readContract.mock.calls.length).toBeGreaterThan(2); // it kept polling
   });
 });
+
+describe('guardian actions refuse only when the key is the TARGET account\'s owner', () => {
+  const pending = { changeHash: ('0x' + '77'.repeat(32)) as Hex, executeAfter: 123n, exists: true };
+  function withOwner(owner: `0x${string}`) {
+    const publicClient = {
+      chain: { id: 84532 },
+      readContract: vi.fn(async ({ functionName }: { functionName: string }) => {
+        if (functionName === 'getGuardrails') return { ...RAILS, guardian: GUARDIAN };
+        if (functionName === 'getPendingChange') return pending;
+        if (functionName === 'getOwner') return owner;
+        throw new Error(functionName);
+      }),
+      simulateContract: vi.fn(async (args: unknown) => ({ request: args })),
+      waitForTransactionReceipt: vi.fn(async () => ({ status: 'success', logs: [] })),
+    };
+    const guardianWallet = { account: { address: GUARDIAN }, writeContract: vi.fn(async () => TX) };
+    return { guardianWallet, c: { publicClient: publicClient as never, guardianWallet: guardianWallet as never, guardianModule: GM, paymentAgreementModule: PAM } };
+  }
+
+  it('a key that owns OTHER accounts may veto for an account it guards', async () => {
+    const { c, guardianWallet } = withOwner(OTHER);
+    await vetoGuardrailChange(c, ACCOUNT);
+    expect(guardianWallet.writeContract).toHaveBeenCalledOnce();
+  });
+
+  it('refuses veto and evacuation when the guardian key owns the target account (nothing sent)', async () => {
+    const { c, guardianWallet } = withOwner(GUARDIAN);
+    await expect(vetoGuardrailChange(c, ACCOUNT)).rejects.toMatchObject({ code: 'UNAUTHORIZED', message: expect.stringContaining('owner key of') });
+    await expect(guardianEvacuate(c, ACCOUNT, '0x0000000000000000000000000000000000000000')).rejects.toMatchObject({ code: 'UNAUTHORIZED' });
+    expect(guardianWallet.writeContract).not.toHaveBeenCalled();
+  });
+});

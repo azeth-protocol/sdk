@@ -390,4 +390,41 @@ describe('account/transfer', () => {
       expect(result.txHash).toBe(TEST_TX_HASH);
     });
   });
+
+  describe('refusal names the guardian tier (no co-signature available here)', () => {
+    const WAD = 10n ** 18n;
+    const GUARDIAN = '0x2307000000000000000000000000000000000001' as `0x${string}`;
+    function client(usdValue: bigint, dailySpent = 0n) {
+      const publicClient = createMockPublicClient();
+      publicClient.readContract.mockImplementation(async (args: { functionName: string }) => {
+        if (args.functionName === 'checkOperation') {
+          return [2, { usdValue, dailySpentUSD: dailySpent, maxTxAmountUSD: WAD / 2n, dailySpendLimitUSD: 3n * WAD, targetWhitelisted: true, oracleStale: false }];
+        }
+        if (args.functionName === 'getGuardrails') {
+          return { maxTxAmountUSD: WAD / 2n, dailySpendLimitUSD: 3n * WAD, guardianMaxTxAmountUSD: 5n * WAD, guardianDailySpendLimitUSD: 15n * WAD, guardian: GUARDIAN, emergencyWithdrawTo: GUARDIAN };
+        }
+        throw new Error(args.functionName);
+      });
+      return publicClient;
+    }
+
+    it('amount inside the guardian tier: says so, names the guardian and how to get the co-signature', async () => {
+      const err = await transfer(smartAccountClient, TEST_SMART_ACCOUNT, { to: TEST_RECIPIENT, token: TEST_TOKEN, amount: 700_000n },
+        client((7n * WAD) / 10n) as never, TEST_ADDRESSES).catch((e: unknown) => e) as { code: string; message: string; details: Record<string, unknown> };
+      expect(err.code).toBe('GUARDIAN_REJECTED');
+      expect(err.message).toContain('exceeds per-transaction limit of $0.5');
+      expect(err.message).toContain('fits the guardian tier (up to $5 per payment');
+      expect(err.message).toContain(GUARDIAN);
+      expect(err.message).toMatch(/guardian's approval/);
+      expect(err.details).toMatchObject({ reason: 'EXCEEDS_TX_LIMIT', fitsGuardianTier: true, guardianCosignPossible: true, guardianMaxTxAmountUSD: '$5' });
+      expect(smartAccountClient.sendTransaction).not.toHaveBeenCalled();
+    });
+
+    it('amount above the guardian tier: says that not even the guardian can allow it', async () => {
+      const err = await transfer(smartAccountClient, TEST_SMART_ACCOUNT, { to: TEST_RECIPIENT, token: TEST_TOKEN, amount: 9_000_000n },
+        client(9n * WAD) as never, TEST_ADDRESSES).catch((e: unknown) => e) as { message: string; details: Record<string, unknown> };
+      expect(err.message).toContain('not even the guardian');
+      expect(err.details).toMatchObject({ fitsGuardianTier: false, guardianCosignPossible: false });
+    });
+  });
 });

@@ -179,7 +179,7 @@ export interface Fetch402Result {
    *  - 'none': No payment was required (non-402 response) */
   paymentMethod: 'x402' | 'smart-account' | 'smart-account-slot' | 'session' | 'agreement' | 'none';
   /** Slot details when `paymentMethod` is 'smart-account-slot'. */
-  slot?: { batchId: bigint; index: bigint; reused: boolean; reservationTxHash?: `0x${string}`; note?: string };
+  slot?: { batchId: bigint; index: bigint; reused: boolean; reservationTxHash?: `0x${string}`; releaseTxHashes?: `0x${string}`[]; note?: string };
   /** True when the payment settled on-chain (see `txHash`) but the seller still answered 402:
    *  paid, nothing delivered. Never set otherwise. */
   sellerRejectedPayment?: boolean;
@@ -759,6 +759,7 @@ async function attemptSlotPayment(
   const slot = {
     batchId: payment.batchId, index: payment.index, reused: payment.reused,
     ...(payment.reservationTxHash ? { reservationTxHash: payment.reservationTxHash } : {}),
+    ...(payment.releaseTxHashes ? { releaseTxHashes: payment.releaseTxHashes } : {}),
   };
 
   let result: Fetch402Result;

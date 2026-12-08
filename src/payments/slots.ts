@@ -106,6 +106,9 @@ export interface SlotPayment {
   reused: boolean;
   /** Set when this call reserved a new batch first (the reservation UserOp's tx hash). */
   reservationTxHash?: Hash;
+  /** Set when expired batches were released first to make room for the new reservation (one tx hash per
+   *  release operation). The release frees the unused slots' amount in the 24-hour window. */
+  releaseTxHashes?: Hash[];
 }
 
 /** Events reported to the caller. */
@@ -218,10 +221,12 @@ export class PaymentSlotManager {
       const bind = req.bindToPayee !== false;
       let batch = state.batches.find((b) => this.usable(b, token, payTo, req.amount, req.domain, voidedThrough, now, bind));
       let reservationTxHash: Hash | undefined;
+      let releaseTxHashes: Hash[] = [];
       if (!batch) {
         const reserved = await this.reserve(state, key, token, payTo, req, now, bind);
         batch = reserved.batch;
         reservationTxHash = reserved.txHash;
+        releaseTxHashes = reserved.releaseTxHashes;
       }
 
       // ── Allocate (write-ahead: the index is persisted before anything is signed). The signed authorisation is
@@ -272,7 +277,11 @@ export class PaymentSlotManager {
       state.purchases[req.purchaseKey] = record;
       await this.cfg.store.save(key, state);
       await this.emit({ type: 'signed', account: this.cfg.account, batchId, index: BigInt(index), payTo, amount: req.amount, reused: false });
-      return { authorization, signature, batchId, index: BigInt(index), reused: false, ...(reservationTxHash ? { reservationTxHash } : {}) };
+      return {
+        authorization, signature, batchId, index: BigInt(index), reused: false,
+        ...(reservationTxHash ? { reservationTxHash } : {}),
+        ...(releaseTxHashes.length > 0 ? { releaseTxHashes } : {}),
+      };
     });
   }
 
@@ -341,7 +350,7 @@ export class PaymentSlotManager {
 
   private async reserve(
     state: SlotState, key: string, token: `0x${string}`, payTo: `0x${string}`, req: SlotPaymentRequest, now: number, bind: boolean,
-  ): Promise<{ batch: SlotBatchRecord; txHash: Hash }> {
+  ): Promise<{ batch: SlotBatchRecord; txHash: Hash; releaseTxHashes: Hash[] }> {
     const rails = await this.cfg.publicClient.readContract({
       address: this.cfg.guardianModule, abi: GuardianModuleAbi, functionName: 'getGuardrails', args: [this.cfg.account],
     }) as { maxTxAmountUSD: bigint; dailySpendLimitUSD: bigint };
@@ -361,8 +370,10 @@ export class PaymentSlotManager {
     const slotUSD = await this.slotUSD(token, maxValue96);
 
     let room = await this.room(rails.dailySpendLimitUSD);
+    let releaseTxHashes: Hash[] = [];
     if (room < slotUSD) {
-      await this.releaseExpiredLocked(state, key);
+      // Not enough room: release the unused slots of expired batches first (reported in the result)
+      releaseTxHashes = await this.releaseExpiredLocked(state, key);
       room = await this.room(rails.dailySpendLimitUSD);
     }
     if (slotUSD === 0n || room < slotUSD) {
@@ -413,7 +424,7 @@ export class PaymentSlotManager {
     state.batches.push(batch);
     await this.cfg.store.save(key, state);
     await this.emit({ type: 'reserved', account: this.cfg.account, token, batchId, count, maxValue: maxValue96, expiry: Number(expiry), payee: batch.payee, txHash });
-    return { batch, txHash };
+    return { batch, txHash, releaseTxHashes };
   }
 
   private async room(dailyLimit: bigint): Promise<bigint> {

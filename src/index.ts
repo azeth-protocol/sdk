@@ -28,7 +28,57 @@ export {
   checkForGuardianResponse,
   tryParseGuardianRequest,
   tryParseGuardianResponse,
+  serializeUserOperation,
+  deserializeUserOperation,
+  decodeOperationAction,
+  reviewGuardianRequest,
+  signGuardianApproval,
+  buildGuardianRequest,
+  isGuardianSignature,
+  MemoryGuardianRequestStore,
+  FileGuardianRequestStore,
+  GUARDIAN_REQUEST_VALIDITY_SECONDS,
+  GUARDIAN_REQUEST_EXPIRY_MARGIN_SECONDS,
+  type SerializedUserOperation,
+  type DecodedOperationAction,
+  type GuardianRequestReview,
+  type GuardianRequestRecord,
+  type GuardianRequestStore,
+  type GuardianCosignRequest,
+  type GuardianCosignCompletion,
+  type InboxGuardianRequest,
 } from './account/guardian-approval.js';
+
+// Limit changes and emergency withdrawal by the owner
+export {
+  proposeGuardrailChange,
+  applyGuardrailChange,
+  cancelGuardrailChange,
+  buildProposedGuardrails,
+  validateProposedGuardrails,
+  isStrictlyTightening,
+  pendingChangeBlocks,
+  readGuardrails,
+  readPendingChange,
+  GUARDRAIL_TIMELOCK_SECONDS,
+  type AccountOperationContext,
+  type GuardrailChangeInput,
+  type PendingChangeState,
+  type ProposeGuardrailChangeResult,
+  type ApplyGuardrailChangeResult,
+  type CancelGuardrailChangeResult,
+} from './account/limits.js';
+export {
+  startEmergencyWithdrawal,
+  executeEmergencyWithdrawal,
+  cancelEmergencyWithdrawal,
+  readPendingEmergency,
+  EMERGENCY_TIMELOCK_SECONDS,
+  EMERGENCY_EXPIRY_SECONDS,
+  type PendingEmergencyState,
+  type StartEmergencyWithdrawalResult,
+  type ExecuteEmergencyWithdrawalResult,
+} from './account/emergency.js';
 
 // Registry operations
 export { buildAgentURI, updateMetadata, updateMetadataBatch, type RegisterParams, type RegisterResult, type MetadataUpdate } from './registry/register.js';
@@ -73,6 +123,14 @@ export {
   type SlotAuthorization,
   type SlotEvent,
 } from './payments/slots.js';
+export {
+  listPaymentBatches,
+  releasePaymentBatches,
+  type PaymentBatchInfo,
+  type PaymentBatchList,
+  type ReleasedBatch,
+  type ReleasePaymentBatchesResult,
+} from './payments/slot-batches.js';
 export {
   MemorySlotStore,
   FileSlotStore,
@@ -172,6 +230,7 @@ export {
   createAzethSmartAccountClient,
   createAzethSmartAccount,
   sendAzethOperation,
+  submitSignedOperation,
   applyCallGasHeadroom,
   type AzethSmartAccountClient,
   type AzethOperationClient,
@@ -187,6 +246,7 @@ export {
   operationWindow,
   encodeOperationCallData,
   decodeOperationWindow,
+  decodeOperationCall,
   maxSelfPaidFeeWei,
   readFeeBudget,
   refreshFeeBudget,

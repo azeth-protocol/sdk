@@ -49,6 +49,7 @@ import {
   chainTimeSeconds,
   combineCosignedSignature,
   cosignedOwnerDigest,
+  decodeOperationCall,
   encodeOperationCallData,
   operationRevertedError,
   operationWindow,
@@ -94,6 +95,13 @@ export interface SmartAccountClientConfig {
   /** GuardianModule address. When set, the pre-flight also checks the account's native gas-fee
    *  budget before sending (otherwise only the bundler/EntryPoint does, with an opaque AA24). */
   guardianModule?: `0x${string}`;
+  /** Prepare operations for a guardian that signs ELSEWHERE (interactive approval): 130-byte stub signature
+   *  and, when the bundler cannot estimate (it simulates without the guardian's signature), a local gas estimate
+   *  from the inner call. Such a client only PREPARES operations; they are signed and sent once the guardian's
+   *  signature has arrived. */
+  externalGuardianCosign?: boolean;
+  /** Length of the signed validity window in seconds (default 600; at most 1800). */
+  operationValiditySeconds?: bigint;
 }
 
 /**
@@ -116,7 +124,9 @@ export async function createAzethSmartAccount(
   guardianKey?: `0x${string}`,
   estimateBundlerClient?: BundlerClient,
   selfGuardianCosign?: boolean,
+  options?: { externalGuardianCosign?: boolean; operationValiditySeconds?: bigint },
 ): Promise<SmartAccount> {
+  const externalGuardian = options?.externalGuardianCosign === true && !guardianKey && !selfGuardianCosign;
   const chainId = publicClient.chain?.id;
   if (!chainId) {
     throw new AzethError('Public client must have a chain configured', 'NETWORK_ERROR');
@@ -173,7 +183,7 @@ export async function createAzethSmartAccount(
         );
       }
       const call = calls[0]!;
-      const window = operationWindow(await chainTimeSeconds(publicClient));
+      const window = operationWindow(await chainTimeSeconds(publicClient), options?.operationValiditySeconds);
       return encodeOperationCallData(
         { to: call.to as `0x${string}`, value: call.value ?? 0n, data: (call.data ?? '0x') as Hex },
         window,
@@ -235,7 +245,7 @@ export async function createAzethSmartAccount(
     // checks themselves run in execution (enforceUserOp) and are covered by callGasLimit.
     getStubSignature: async () => {
       const stub65 = ('0x' + '00'.repeat(31) + '01' + '00'.repeat(31) + '01' + '1b') as Hex;
-      if (guardianKey || selfGuardianCosign) {
+      if (guardianKey || selfGuardianCosign || externalGuardian) {
         // 130-byte stub: two valid ECDSA dummy signatures for owner + guardian —
         // estimation must exercise the same dual-signature validation path that
         // the real signature will take (guardian tier costs more verification gas).
@@ -291,6 +301,16 @@ export async function createAzethSmartAccount(
           if (guardianKey || selfGuardianCosign) {
             try {
               return await estimateCosignedLocally(publicClient, smartAccountRef, userOperation);
+            } catch {
+              return undefined;
+            }
+          }
+          // The guardian signs elsewhere: no co-signed provisional op can be simulated here. Estimate the inner
+          // call from the account and add the execution-check headroom (the guardian's signature is checked at
+          // completion by the pre-flight simulation of the real co-signed operation).
+          if (externalGuardian) {
+            try {
+              return await estimateForExternalGuardian(publicClient, smartAccountRef, userOperation);
             } catch {
               return undefined;
             }
@@ -354,6 +374,36 @@ async function estimateCosignedLocally(
   });
   return {
     callGasLimit: applyCallGasHeadroom(gas),
+    verificationGasLimit: LOCAL_VERIFICATION_GAS_LIMIT,
+    preVerificationGas: LOCAL_PRE_VERIFICATION_GAS,
+    ...(hasPaymaster ? { paymasterVerificationGasLimit: 100_000n, paymasterPostOpGasLimit: 100_000n } : {}),
+  };
+}
+
+/** Extra call gas for an operation co-signed by a guardian that signs elsewhere: the guardian signature check in
+ *  execution (ECDSA recovery, guardian-tier window read) on top of {@link CALL_GAS_HEADROOM}. */
+export const EXTERNAL_COSIGN_CALL_GAS_EXTRA = 60_000n;
+
+/** Estimate an operation whose guardian signature is not available here: `eth_estimateGas` of the inner call from
+ *  the account (which includes the 21,000 intrinsic gas, kept as margin) plus the execution-check headroom. Throws
+ *  when the inner call itself would revert. */
+async function estimateForExternalGuardian(
+  publicClient: PublicClient<Transport, Chain>,
+  account: SmartAccount,
+  userOperation: UserOperationRequest,
+): Promise<{ callGasLimit: bigint; verificationGasLimit: bigint; preVerificationGas: bigint;
+  paymasterVerificationGasLimit?: bigint; paymasterPostOpGasLimit?: bigint }> {
+  const decoded = decodeOperationCall((userOperation as { callData: Hex }).callData);
+  if (!decoded) throw new AzethError('Cannot decode the operation call for a local gas estimate', 'INVALID_INPUT');
+  const hasPaymaster = Boolean((userOperation as { paymaster?: `0x${string}` }).paymaster);
+  const innerGas = await publicClient.estimateGas({
+    account: account.address,
+    to: decoded.call.to,
+    value: decoded.call.value,
+    data: decoded.call.data,
+  });
+  return {
+    callGasLimit: applyCallGasHeadroom(innerGas) + EXTERNAL_COSIGN_CALL_GAS_EXTRA,
     verificationGasLimit: LOCAL_VERIFICATION_GAS_LIMIT,
     preVerificationGas: LOCAL_PRE_VERIFICATION_GAS,
     ...(hasPaymaster ? { paymasterVerificationGasLimit: 100_000n, paymasterPostOpGasLimit: 100_000n } : {}),
@@ -498,6 +548,7 @@ export async function createAzethSmartAccountClient(
     config.guardianKey,
     estimateBundlerClient,
     config.selfGuardianCosign,
+    { externalGuardianCosign: config.externalGuardianCosign, operationValiditySeconds: config.operationValiditySeconds },
   );
 
   const bundlerUrlForFees = resolvedBundlerUrl;
@@ -619,18 +670,30 @@ export async function sendAzethOperation(
   }
   const signature = await client.account.signUserOperation(prepared as Parameters<SmartAccount['signUserOperation']>[0]);
   const signed = { ...prepared, signature } as UserOperation<'0.7'>;
+  return submitSignedOperation(client, publicClient, signed, { guardianModule: options?.guardianModule, callValue: call.value ?? 0n });
+}
 
+/** Pre-flight and send an operation that is already fully signed, then wait for it: the same checks as
+ *  {@link sendAzethOperation} (nothing is sent when the simulation fails; an included-but-reverted operation throws
+ *  `OPERATION_REVERTED`). Used to complete an operation co-signed by a guardian that signed elsewhere.
+ *  @returns The transaction hash of the bundle that included the successful operation */
+export async function submitSignedOperation(
+  client: Pick<AzethOperationClient, 'request' | 'waitForUserOperationReceipt'>,
+  publicClient: PublicClient<Transport, Chain>,
+  signed: UserOperation<'0.7'>,
+  options?: { guardianModule?: `0x${string}`; callValue?: bigint },
+): Promise<Hash> {
   await preflightOperation({
     publicClient,
     userOperation: signed,
     guardianModule: options?.guardianModule,
-    callValue: call.value ?? 0n,
+    callValue: options?.callValue ?? 0n,
   });
 
   const userOpHash = await client.request(
     {
       method: 'eth_sendUserOperation',
-      params: [formatUserOperationRequest(signed), client.account.entryPoint.address],
+      params: [formatUserOperationRequest(signed), entryPoint07Address],
     },
     { retryCount: 0 },
   );

@@ -7,7 +7,9 @@ import {
   type Transport,
   type WalletClient,
   concat,
+  decodeFunctionData,
   encodeFunctionData,
+  getAddress,
   keccak256,
   toBytes,
   formatEther,
@@ -98,11 +100,34 @@ export interface OperationCall {
   data?: Hex;
 }
 
-/** Compute the default validity window for an operation built at `nowSeconds`:
- *  `validAfter = now - 60 s`, `validUntil = validAfter + 600 s`. */
-export function operationWindow(nowSeconds: bigint): OperationWindow {
+/** Compute the validity window for an operation built at `nowSeconds`:
+ *  `validAfter = now - 60 s`, `validUntil = validAfter + validitySeconds` (default 600 s; at most 30 minutes). */
+export function operationWindow(nowSeconds: bigint, validitySeconds: bigint = USER_OP_VALIDITY_SECONDS): OperationWindow {
   const validAfter = nowSeconds > USER_OP_VALID_AFTER_SKEW_SECONDS ? nowSeconds - USER_OP_VALID_AFTER_SKEW_SECONDS : 0n;
-  return { validAfter, validUntil: validAfter + USER_OP_VALIDITY_SECONDS };
+  const validity = validitySeconds > MAX_USER_OP_VALIDITY_SECONDS ? MAX_USER_OP_VALIDITY_SECONDS : validitySeconds;
+  return { validAfter, validUntil: validAfter + validity };
+}
+
+/** Decode the single call of an operation's callData
+ *  (`executeUserOp.selector ‖ validAfter ‖ validUntil ‖ execute(bytes32(0), target ‖ value ‖ data)`).
+ *  @returns the window and the call, or undefined when the callData has another shape */
+export function decodeOperationCall(callData: Hex): (OperationWindow & { call: Required<OperationCall> }) | undefined {
+  const window = decodeOperationWindow(callData);
+  if (!window) return undefined;
+  try {
+    const exec = decodeFunctionData({ abi: AzethAccountAbi, data: `0x${callData.slice(34)}` as Hex });
+    if (exec.functionName !== 'execute') return undefined;
+    const mode = exec.args[0] as Hex;
+    if (BigInt(mode) !== 0n) return undefined;
+    const execData = exec.args[1] as Hex;
+    if (execData.length < 2 + 2 * 52) return undefined;
+    const to = getAddress(`0x${execData.slice(2, 42)}`);
+    const value = BigInt(`0x${execData.slice(42, 106)}`);
+    const data = `0x${execData.slice(106)}` as Hex;
+    return { ...window, call: { to, value, data } };
+  } catch {
+    return undefined;
+  }
 }
 
 /** Encode a UserOperation's callData:

@@ -117,25 +117,49 @@ async function preflightCheck(
     dailySpendLimitUSD: formatUSD(details.dailySpendLimitUSD),
   };
 
+  // Guardian tier: above the standard limits (or at a stale price) the guardian's co-signature allows up to the
+  // guardian-tier limits. Say so, and whether this amount fits them.
+  let tierNote = '';
+  if (reason === 2 || reason === 3 || reason === 5 || reason === 6) {
+    try {
+      const tier = await publicClient.readContract({
+        address: guardianAddress, abi: GuardianModuleAbi, functionName: 'getGuardrails', args: [smartAccount],
+      }) as { guardianMaxTxAmountUSD: bigint; guardianDailySpendLimitUSD: bigint; guardian: `0x${string}` };
+      const fits = details.usdValue <= tier.guardianMaxTxAmountUSD
+        && details.dailySpentUSD + details.usdValue <= tier.guardianDailySpendLimitUSD;
+      errorDetails['guardianMaxTxAmountUSD'] = formatUSD(tier.guardianMaxTxAmountUSD);
+      errorDetails['guardianDailySpendLimitUSD'] = formatUSD(tier.guardianDailySpendLimitUSD);
+      errorDetails['guardian'] = tier.guardian;
+      errorDetails['fitsGuardianTier'] = fits;
+      // A co-signature can satisfy this refusal (not an uninitialised account, not a whitelist gap)
+      errorDetails['guardianCosignPossible'] = fits;
+      tierNote = fits
+        ? ` It fits the guardian tier (up to ${formatUSD(tier.guardianMaxTxAmountUSD)} per payment and ${formatUSD(tier.guardianDailySpendLimitUSD)} in any 24 hours): with the co-signature of the guardian (${tier.guardian}) it can be sent — request the guardian's approval (the guardian approves with its own key; nothing is shared).`
+        : ` It is also above the guardian tier (up to ${formatUSD(tier.guardianMaxTxAmountUSD)} per payment and ${formatUSD(tier.guardianDailySpendLimitUSD)} in any 24 hours, spent: ${formatUSD(details.dailySpentUSD)}): not even the guardian's co-signature allows it.`;
+    } catch {
+      // Guardian tier unknown: the refusal stands without the note
+    }
+  }
+
   let message: string;
   switch (reason) {
     case 1: // ACCOUNT_NOT_INITIALIZED
       message = `Smart account ${smartAccount} is not initialized with GuardianModule`;
       break;
     case 2: // EXCEEDS_TX_LIMIT
-      message = `Transfer of ${formatUSD(details.usdValue)} exceeds per-transaction limit of ${formatUSD(details.maxTxAmountUSD)}`;
+      message = `Transfer of ${formatUSD(details.usdValue)} exceeds per-transaction limit of ${formatUSD(details.maxTxAmountUSD)}.${tierNote}`;
       break;
     case 3: // EXCEEDS_DAILY_LIMIT
-      message = `Transfer of ${formatUSD(details.usdValue)} would bring spending in the last 24 hours to ${formatUSD(details.dailySpentUSD + details.usdValue)}, above the daily limit of ${formatUSD(details.dailySpendLimitUSD)} (rolling 24-hour window)`;
+      message = `Transfer of ${formatUSD(details.usdValue)} would bring spending in the last 24 hours to ${formatUSD(details.dailySpentUSD + details.usdValue)}, above the daily limit of ${formatUSD(details.dailySpendLimitUSD)} (rolling 24-hour window).${tierNote}`;
       break;
     case 4: // TARGET_NOT_WHITELISTED
       message = `Target ${target} is not in the token or protocol whitelist. Add it via setTokenWhitelist() or setProtocolWhitelist()`;
       break;
     case 5: // ORACLE_STALE
-      message = `Price oracle is stale — guardian co-signature required for this transfer`;
+      message = `Price oracle is stale — guardian co-signature required for this transfer.${tierNote}`;
       break;
     case 6: // GUARDIAN_REQUIRED
-      message = `Guardian co-signature required for this operation`;
+      message = `Guardian co-signature required for this operation.${tierNote}`;
       break;
     default:
       message = `Guardian validation failed (reason ${reason})`;

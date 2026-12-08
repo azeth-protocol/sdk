@@ -240,6 +240,26 @@ describe('release of unused slots', () => {
   });
 });
 
+describe('automatic release before a reservation is explicit in the result', () => {
+  it('reports the release transactions that made room for the new reservation', async () => {
+    const { manager, chain, sendOperation } = setup(undefined, { dailyUSD: 6n * WAD, maxTxUSD: 1n * WAD });
+    await manager.prepare(req({ maxAmount: 1_000_000n }));
+    chain.now += 3601n;
+    chain.spentUSD = 6n * WAD;
+    const inner = sendOperation.getMockImplementation()!;
+    sendOperation.mockImplementation(async (call: { to: `0x${string}`; data?: `0x${string}` }) => {
+      const hash = await inner(call);
+      // the contract frees the unused slot's room on release
+      if (decodeFunctionData({ abi: GuardianModuleAbi, data: call.data! }).functionName === 'releasePaymentSlots') chain.spentUSD = 0n;
+      return hash;
+    });
+    const p = await manager.prepare(req({ purchaseKey: keccak256(toHex('after-release')), maxAmount: 1_000_000n }));
+    expect(p.releaseTxHashes).toHaveLength(1);
+    expect(p.reservationTxHash).toBeDefined();
+    expect(p.batchId).toBe(2n);
+  });
+});
+
 describe('FileSlotStore persistence (survives a restart)', () => {
   let dir: string;
   beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), 'azeth-slots-')); });

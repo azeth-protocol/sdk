@@ -5,6 +5,7 @@ import {
   hexToBytes,
   bytesToHex,
   encodeFunctionData,
+  erc20Abi,
   getAddress,
   type PublicClient,
   type WalletClient,
@@ -13,10 +14,13 @@ import {
   type Account,
 } from 'viem';
 import { base, baseSepolia, sepolia as ethereumSepoliaChain, mainnet as ethereumChain } from 'viem/chains';
-import { privateKeyToAccount } from 'viem/accounts';
+import { privateKeyToAccount, type PrivateKeyAccount } from 'viem/accounts';
+import { entryPoint07Abi, entryPoint07Address, getUserOperationHash, type UserOperation } from 'viem/account-abstraction';
+import crypto from 'node:crypto';
 import {
   AzethError,
   AZETH_CONTRACTS,
+  formatTokenAmount,
   SUPPORTED_CHAINS,
   TOKENS,
   arcTestnetChain,
@@ -76,6 +80,29 @@ import { BudgetManager, type BudgetConfig, type BudgetCheckResult, type BudgetTi
 import { createAzethSmartAccountClient, type AzethSmartAccountClient } from './utils/userop.js';
 import { readFeeBudget, refreshFeeBudget as refreshFeeBudgetFn, type FeeBudget, type RefreshFeeBudgetResult } from './utils/operation.js';
 import { PaymentSlotManager } from './payments/slots.js';
+import { listPaymentBatches as listPaymentBatchesFn, releasePaymentBatches as releasePaymentBatchesFn, type PaymentBatchList, type ReleasePaymentBatchesResult } from './payments/slot-batches.js';
+import {
+  applyGuardrailChange, cancelGuardrailChange, proposeGuardrailChange, readGuardrails,
+  type AccountOperationContext, type ApplyGuardrailChangeResult, type CancelGuardrailChangeResult,
+  type GuardrailChangeInput, type ProposeGuardrailChangeResult,
+} from './account/limits.js';
+import {
+  cancelEmergencyWithdrawal as cancelEmergencyFn, executeEmergencyWithdrawal as executeEmergencyFn,
+  startEmergencyWithdrawal as startEmergencyFn,
+  type ExecuteEmergencyWithdrawalResult, type StartEmergencyWithdrawalResult,
+} from './account/emergency.js';
+import { getPendingGuardrailChanges, type PendingGuardrailChange } from './account/guardian-actions.js';
+import {
+  FileGuardianRequestStore, GUARDIAN_REQUEST_EXPIRY_MARGIN_SECONDS, GUARDIAN_REQUEST_VALIDITY_SECONDS,
+  MemoryGuardianRequestStore, buildGuardianRequest, checkForGuardianResponse, deserializeUserOperation,
+  isGuardianSignature, reviewGuardianRequest, serializeUserOperation, signGuardianApproval,
+  tryParseGuardianRequest, tryParseGuardianResponse,
+  type GuardianApprovalRequest, type GuardianApprovalResponse, type GuardianCosignCompletion, type GuardianCosignRequest,
+  type GuardianRequestRecord, type GuardianRequestStore, type InboxGuardianRequest,
+} from './account/guardian-approval.js';
+import { submitSignedOperation, type AzethOperationClient } from './utils/userop.js';
+import { chainTimeSeconds, combineCosignedSignature, cosignedOwnerDigest, decodeOperationCall, type OperationCall } from './utils/operation.js';
+import { decodeRevertData, getRevertData } from './utils/errors.js';
 import { FileSlotStore, MemorySlotStore, type SlotStore } from './payments/slot-store.js';
 import type { PaymasterPolicy } from './utils/paymaster.js';
 /** viem Chain objects per supported chain name */
@@ -137,6 +164,12 @@ export interface AzethKitConfig {
   slotStore?: SlotStore;
   /** Shorthand for `slotStore: new FileSlotStore(slotStoreDir)` (ignored when `slotStore` is set). */
   slotStoreDir?: string;
+  /** Where the owner's pending guardian co-signature requests are kept until completed. Default: in memory.
+   *  Short-lived processes (one client per call) must pass a persistent store, or a request cannot be completed
+   *  from another call. */
+  guardianRequestStore?: GuardianRequestStore;
+  /** Shorthand for `guardianRequestStore: new FileGuardianRequestStore(guardianRequestDir)`. */
+  guardianRequestDir?: string;
 }
 
 /** Simplified account creation — auto-fills owner, guardrails, and wraps into registry.
@@ -195,7 +228,7 @@ export interface PayResult {
    *  'agreement' = access granted via an active on-chain payment agreement. */
   paymentMethod: 'x402' | 'smart-account' | 'smart-account-slot' | 'session' | 'agreement' | 'none';
   /** Slot details when the payment used a reserved payment slot. */
-  slot?: { batchId: bigint; index: bigint; reused: boolean; reservationTxHash?: `0x${string}`; note?: string };
+  slot?: { batchId: bigint; index: bigint; reused: boolean; reservationTxHash?: `0x${string}`; releaseTxHashes?: `0x${string}`[]; note?: string };
 }
 
 /** AzethKit -- Trust Infrastructure SDK for the Machine Economy
@@ -265,6 +298,10 @@ export class AzethKit {
   private readonly _slotStore: SlotStore;
   /** Payment slot managers per smart account. */
   private readonly _slotManagers: Map<string, PaymentSlotManager> = new Map();
+  /** Owner's pending guardian co-signature requests. */
+  private readonly _guardianRequests: GuardianRequestStore;
+  /** Clients that prepare operations for a guardian signing elsewhere, per smart account. */
+  private readonly _externalGuardianClients: Map<string, AzethSmartAccountClient> = new Map();
 
   private constructor(
     address: `0x${string}`,
@@ -282,6 +319,7 @@ export class AzethKit {
     guardianKey?: `0x${string}`,
     guardianAutoSign?: boolean,
     slotStore?: SlotStore,
+    guardianRequestStore?: GuardianRequestStore,
   ) {
     this.address = address;
     this.chainName = chainName;
@@ -299,6 +337,7 @@ export class AzethKit {
     this._guardianKey = guardianKey;
     this._guardianAutoSign = guardianAutoSign === true;
     this._slotStore = slotStore ?? new MemorySlotStore();
+    this._guardianRequests = guardianRequestStore ?? new MemoryGuardianRequestStore();
   }
 
   /** Create an AzethKit instance from a private key
@@ -365,6 +404,7 @@ export class AzethKit {
       config.guardianKey,
       config.guardianAutoSign,
       config.slotStore ?? (config.slotStoreDir ? new FileSlotStore(config.slotStoreDir) : undefined),
+      config.guardianRequestStore ?? (config.guardianRequestDir ? new FileGuardianRequestStore(config.guardianRequestDir) : undefined),
     );
   }
 
@@ -977,6 +1017,342 @@ export class AzethKit {
     return manager.releaseExpired(token ?? TOKENS[this.chainName].USDC);
   }
 
+  /** List the account's most recent reserved payment-slot batches as recorded on-chain (newest first), with their
+   *  status: `live`, `void`, `releasable` (expired with unchecked slots) or `released`.
+   *  @param options.account - Optional: specific smart account (defaults to first)
+   *  @param options.limit - how many recent batches to read (default 20, max 100) */
+  async listPaymentBatches(options?: { account?: `0x${string}`; limit?: number }): Promise<PaymentBatchList> {
+    this._requireNotDestroyed();
+    return listPaymentBatchesFn(
+      this.publicClient, requireAddress(this.addresses, 'guardianModule'),
+      options?.account ?? await this.resolveSmartAccount(), { limit: options?.limit },
+    );
+  }
+
+  /** Release the unused slots of expired payment-slot batches found on-chain (one UserOperation per 128 slots).
+   *  With `batchId`, only that batch — refused with a clear error (nothing sent) when it has not expired yet.
+   *  @param options.account - Optional: specific smart account (defaults to first) */
+  async releasePaymentBatches(options?: { account?: `0x${string}`; batchId?: bigint; limit?: number }): Promise<ReleasePaymentBatchesResult> {
+    this._requireNotDestroyed();
+    const account = options?.account ?? await this.resolveSmartAccount();
+    return releasePaymentBatchesFn(await this._accountOperationContext(account), account, { batchId: options?.batchId, limit: options?.limit });
+  }
+
+  // ──────────────────────────────────────────────
+  // Limit changes, emergency withdrawal (owner)
+  // ──────────────────────────────────────────────
+
+  /** Propose new limits (unspecified fields keep their current value). A change that only lowers limits and keeps
+   *  the guardian and the emergency address applies at once; anything else waits 24 hours, can be vetoed by the
+   *  guardian, and must then be applied with {@link applyLimitsChange}. No proposal is accepted while another
+   *  change is pending (not even a tightening).
+   *  @param account - Optional: specific smart account (defaults to first) */
+  async proposeLimits(changes: GuardrailChangeInput, account?: `0x${string}`): Promise<ProposeGuardrailChangeResult> {
+    this._requireNotDestroyed();
+    const resolved = account ?? await this.resolveSmartAccount();
+    return proposeGuardrailChange(await this._accountOperationContext(resolved), resolved, changes);
+  }
+
+  /** Apply the pending limit change once its 24-hour delay has passed (within 72 hours after that).
+   *  @param account - Optional: specific smart account (defaults to first) */
+  async applyLimitsChange(account?: `0x${string}`): Promise<ApplyGuardrailChangeResult> {
+    this._requireNotDestroyed();
+    const resolved = account ?? await this.resolveSmartAccount();
+    const result = await applyGuardrailChange(await this._accountOperationContext(resolved), resolved);
+    // The guardian may have changed: forget what was derived from the old one
+    this._selfGuardianCache.delete(resolved.toLowerCase());
+    this._smartAccountClients.delete(resolved.toLowerCase());
+    return result;
+  }
+
+  /** Cancel the pending limit change (owner).
+   *  @param account - Optional: specific smart account (defaults to first) */
+  async cancelLimitsChange(account?: `0x${string}`): Promise<CancelGuardrailChangeResult> {
+    this._requireNotDestroyed();
+    const resolved = account ?? await this.resolveSmartAccount();
+    return cancelGuardrailChange(await this._accountOperationContext(resolved), resolved);
+  }
+
+  /** The account's pending limit change with the proposed values decoded (null when none is pending).
+   *  @param account - Optional: specific smart account (defaults to first) */
+  async getPendingLimitsChange(account?: `0x${string}`): Promise<PendingGuardrailChange | null> {
+    this._requireNotDestroyed();
+    const resolved = account ?? await this.resolveSmartAccount();
+    const changes = await getPendingGuardrailChanges(this.publicClient, requireAddress(this.addresses, 'guardianModule'), [resolved]);
+    return changes[0] ?? null;
+  }
+
+  /** Start an emergency withdrawal of one token to the registered emergency address (executable after one hour,
+   *  within the following 24 hours; voids outstanding payment-slot batches; the guardian can cancel it).
+   *  @param token - token address, `0x0…0` for the native currency (default: this chain's USDC)
+   *  @param account - Optional: specific smart account (defaults to first) */
+  async startEmergencyWithdrawal(token?: `0x${string}`, account?: `0x${string}`): Promise<StartEmergencyWithdrawalResult> {
+    this._requireNotDestroyed();
+    const resolved = account ?? await this.resolveSmartAccount();
+    if (token !== undefined) validateAddress(token, 'token');
+    return startEmergencyFn(await this._accountOperationContext(resolved), resolved, token ?? TOKENS[this.chainName].USDC);
+  }
+
+  /** Execute a due emergency withdrawal: the whole balance of the pending token (or `amount`) to the registered
+   *  emergency address, outside the spending limits.
+   *  @param options.account - Optional: specific smart account (defaults to first) */
+  async executeEmergencyWithdrawal(options?: { amount?: bigint; account?: `0x${string}` }): Promise<ExecuteEmergencyWithdrawalResult> {
+    this._requireNotDestroyed();
+    const resolved = options?.account ?? await this.resolveSmartAccount();
+    return executeEmergencyFn(await this._accountOperationContext(resolved), resolved, options?.amount);
+  }
+
+  /** Cancel the pending emergency withdrawal (owner).
+   *  @param account - Optional: specific smart account (defaults to first) */
+  async cancelEmergencyWithdrawal(account?: `0x${string}`): Promise<{ txHash: `0x${string}`; account: `0x${string}`; token: `0x${string}` }> {
+    this._requireNotDestroyed();
+    const resolved = account ?? await this.resolveSmartAccount();
+    return cancelEmergencyFn(await this._accountOperationContext(resolved), resolved);
+  }
+
+  // ──────────────────────────────────────────────
+  // Guardian co-signature without sharing keys (interactive, over XMTP)
+  // ──────────────────────────────────────────────
+
+  /** Ask the account's guardian to co-sign ONE operation. The operation is prepared and signed by the owner here
+   *  (owner part of the co-signed form), the complete operation is sent to the guardian's address over XMTP and the
+   *  request is stored. Nothing is sent on-chain until the guardian has signed: complete it with
+   *  {@link completeGuardianCosignature}. The request expires shortly before the operation's signed window closes
+   *  (about 23 minutes); another operation from the account in between makes it void (nonce).
+   *  @throws AzethError INVALID_INPUT when the guardian is the owner itself; RECIPIENT_UNREACHABLE when the guardian
+   *    is not reachable over XMTP; NETWORK_ERROR when the request could not be delivered */
+  async requestGuardianCosignature(
+    call: OperationCall,
+    params: { account?: `0x${string}`; operation: GuardianApprovalRequest['operation']; reason: string },
+  ): Promise<GuardianCosignRequest> {
+    this._requireNotDestroyed();
+    const account = params.account ?? await this.resolveSmartAccount();
+    const guardianModule = requireAddress(this.addresses, 'guardianModule');
+    const [rails, spent] = await Promise.all([
+      readGuardrails(this.publicClient, guardianModule, account),
+      this.publicClient.readContract({ address: guardianModule, abi: GuardianModuleAbi, functionName: 'getDailySpentUSD', args: [account] }) as Promise<bigint>,
+    ]);
+    const guardian = getAddress(rails.guardian);
+    if (guardian === getAddress(this.address)) {
+      throw new AzethError('The guardian of this account is the owner key itself: operations are co-signed automatically; there is nobody to ask.', 'INVALID_INPUT', { account });
+    }
+    const messaging = await this._ensureMessaging();
+    if (!(await messaging.canReach(guardian))) {
+      throw new AzethError(
+        `The guardian ${guardian} is not reachable over XMTP: it must have used XMTP at least once with its key (e.g. start its Azeth MCP server or CLI with that key). Nothing was prepared or sent.`,
+        'RECIPIENT_UNREACHABLE', { guardian },
+      );
+    }
+
+    const client = await this._getExternalGuardianClient(account);
+    let prepared: UserOperation<'0.7'>;
+    try {
+      prepared = await (client as unknown as AzethOperationClient).prepareUserOperation({ calls: [call] });
+    } catch (err: unknown) {
+      const revertData = getRevertData(err);
+      const decoded = revertData ? decodeRevertData(revertData) : undefined;
+      throw new AzethError(
+        `Could not prepare the operation for the guardian: ${decoded?.message ?? (err instanceof Error ? err.message : String(err))} Nothing was sent.`,
+        decoded?.code ?? 'CONTRACT_ERROR', { stage: 'prepare', feePaid: false },
+      );
+    }
+    const chainId = this.publicClient.chain.id;
+    const op = { ...prepared, sender: account, signature: '0x' } as UserOperation<'0.7'>;
+    const userOpHash = getUserOperationHash({ chainId, entryPointAddress: entryPoint07Address, entryPointVersion: '0.7', userOperation: op });
+    const ownerSignature = await this.walletClient.signMessage({ message: { raw: cosignedOwnerDigest(userOpHash) } });
+    const window = decodeOperationCall(op.callData);
+    const now = await chainTimeSeconds(this.publicClient);
+    const secondsLeft = window ? window.validUntil - now - GUARDIAN_REQUEST_EXPIRY_MARGIN_SECONDS : 0n;
+    if (secondsLeft <= 0n) throw new AzethError('The prepared operation has no time left in its signed window. Retry.', 'INTERNAL_ERROR');
+    const record: GuardianRequestRecord = {
+      requestId: crypto.randomUUID(),
+      chainId, account: getAddress(account), guardian,
+      userOperation: serializeUserOperation(op), userOpHash, ownerSignature,
+      operation: params.operation, reason: params.reason,
+      callValue: (call.value ?? 0n).toString(),
+      createdAt: Date.now(), expiresAt: Date.now() + Number(secondsLeft) * 1000,
+      status: 'waiting',
+    };
+    await this._guardianRequests.save(record);
+    const fmt = (v: bigint) => `$${formatTokenAmount(v, 18, 2)}`;
+    const message = buildGuardianRequest(record, {
+      maxTxAmountUSD: fmt(rails.maxTxAmountUSD), dailySpendLimitUSD: fmt(rails.dailySpendLimitUSD),
+      guardianMaxTxAmountUSD: fmt(rails.guardianMaxTxAmountUSD), guardianDailySpendLimitUSD: fmt(rails.guardianDailySpendLimitUSD),
+      dailySpentUSD: fmt(spent),
+    });
+    try {
+      await messaging.sendMessage({ to: guardian, content: JSON.stringify(message) });
+    } catch (err: unknown) {
+      await this._guardianRequests.save({ ...record, status: 'expired', rejectionReason: 'not delivered' });
+      throw new AzethError(
+        `Could not deliver the request to the guardian over XMTP: ${err instanceof Error ? err.message : String(err)}. Nothing was sent on-chain.`,
+        'NETWORK_ERROR', { cause: 'xmtp', guardian },
+      );
+    }
+    return {
+      status: 'waiting', requestId: record.requestId, account: record.account, guardian, userOpHash,
+      expiresAt: new Date(record.expiresAt).toISOString(), operation: record.operation,
+    };
+  }
+
+  /** Ask the guardian to co-sign a transfer that the standard limits refuse but the guardian tier allows (or that
+   *  needs the guardian because a price is stale). Checked first with `GuardianModule.checkOperation`.
+   *  @throws AzethError GUARDIAN_REJECTED when the transfer fits the standard limits already, or does not fit even
+   *    the guardian tier; INVALID_INPUT for a token that is not allowed */
+  async requestTransferCosignature(params: TransferParams, fromAccount?: `0x${string}`): Promise<GuardianCosignRequest> {
+    this._requireNotDestroyed();
+    validateAddress(params.to, 'to');
+    if (params.amount <= 0n) throw new AzethError('Transfer amount must be positive', 'INVALID_INPUT', { field: 'amount' });
+    const account = fromAccount ?? await this.resolveSmartAccount();
+    const guardianModule = requireAddress(this.addresses, 'guardianModule');
+    const target = params.token ?? params.to;
+    const token = params.token ?? '0x0000000000000000000000000000000000000000';
+    const [[reason, details], rails] = await Promise.all([
+      this.publicClient.readContract({ address: guardianModule, abi: GuardianModuleAbi, functionName: 'checkOperation', args: [account, target, params.amount, token] }) as Promise<readonly [number, { usdValue: bigint; dailySpentUSD: bigint }]>,
+      readGuardrails(this.publicClient, guardianModule, account),
+    ]);
+    const fmt = (v: bigint) => `$${formatTokenAmount(v, 18, 2)}`;
+    if (reason === 0) {
+      throw new AzethError('This transfer fits the standard limits: send it directly, no guardian needed. Nothing was requested.', 'GUARDIAN_REJECTED', { reason: 'OK' });
+    }
+    if (reason === 1 || reason === 4) {
+      throw new AzethError(
+        reason === 1 ? `Smart account ${account} is not initialized with GuardianModule` : `Token ${target} is not allowed for this account; the guardian's co-signature does not change that (whitelist it first).`,
+        'GUARDIAN_REJECTED', { reason: reason === 1 ? 'ACCOUNT_NOT_INITIALIZED' : 'TARGET_NOT_WHITELISTED' },
+      );
+    }
+    if (details.usdValue > rails.guardianMaxTxAmountUSD || details.dailySpentUSD + details.usdValue > rails.guardianDailySpendLimitUSD) {
+      throw new AzethError(
+        `Transfer of ${fmt(details.usdValue)} does not fit even the guardian tier (up to ${fmt(rails.guardianMaxTxAmountUSD)} per payment, ${fmt(rails.guardianDailySpendLimitUSD)} in any 24 hours; spent: ${fmt(details.dailySpentUSD)}). Nothing was requested.`,
+        'GUARDIAN_REJECTED', { reason: 'EXCEEDS_GUARDIAN_TIER', usdValue: fmt(details.usdValue) },
+      );
+    }
+    const call: OperationCall = params.token
+      ? { to: params.token, value: 0n, data: encodeFunctionData({ abi: erc20Abi, functionName: 'transfer', args: [params.to, params.amount] }) }
+      : { to: params.to, value: params.amount, data: '0x' };
+    const why = ['', '', 'EXCEEDS_TX_LIMIT', 'EXCEEDS_DAILY_LIMIT', '', 'ORACLE_STALE', 'GUARDIAN_REQUIRED'][reason] ?? 'GUARDIAN_REQUIRED';
+    return this.requestGuardianCosignature(call, {
+      account,
+      operation: {
+        type: 'transfer',
+        description: `Transfer of ${fmt(details.usdValue)} from ${account} to ${params.to}`,
+        to: params.to,
+        amount: params.amount.toString(),
+        usdValue: fmt(details.usdValue),
+      },
+      reason: why,
+    });
+  }
+
+  /** Complete a co-signature request: when the guardian has approved, its signature is checked against the account's
+   *  guardian on-chain, the co-signed operation is simulated (pre-flight) and sent. Otherwise reports the state.
+   *  @throws AzethError INVALID_INPUT for an unknown request id; UNAUTHORIZED when the returned signature is not the
+   *    guardian's; the pre-flight errors when the operation would fail now (nothing sent) */
+  async completeGuardianCosignature(requestId: string): Promise<GuardianCosignCompletion> {
+    this._requireNotDestroyed();
+    const record = await this._guardianRequests.load(requestId);
+    if (!record) {
+      throw new AzethError(`No guardian request "${requestId}" was found in this client's request store.`, 'INVALID_INPUT', { requestId });
+    }
+    const base = { requestId, account: record.account, operation: record.operation };
+    if (record.chainId !== this.publicClient.chain.id) {
+      throw new AzethError(`Request "${requestId}" is for chain ${record.chainId}; this client is on chain ${this.publicClient.chain.id}.`, 'INVALID_INPUT', { requestId });
+    }
+    if (record.status === 'submitted' && record.txHash) return { status: 'submitted', ...base, txHash: record.txHash };
+    if (record.status === 'rejected') return { status: 'rejected', ...base, ...(record.rejectionReason ? { reason: record.rejectionReason } : {}) };
+    if (record.status === 'expired') return { status: 'expired', ...base, reason: record.rejectionReason ?? 'the request expired' };
+    if (Date.now() > record.expiresAt) {
+      await this._guardianRequests.save({ ...record, status: 'expired', rejectionReason: 'the request expired before the guardian approved it' });
+      return { status: 'expired', ...base, reason: 'the request expired before the guardian approved it; repeat the operation to send a new request' };
+    }
+    const op = deserializeUserOperation(record.userOperation);
+    const nonce = await this.publicClient.readContract({
+      address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'getNonce', args: [op.sender, 0n],
+    }) as bigint;
+    if (nonce !== op.nonce) {
+      const reason = 'another operation of the account was sent after this request was prepared (nonce used); repeat the operation to send a new request';
+      await this._guardianRequests.save({ ...record, status: 'expired', rejectionReason: reason });
+      return { status: 'expired', ...base, reason };
+    }
+    const messaging = await this._ensureMessaging();
+    const response = await checkForGuardianResponse(messaging, record.guardian, requestId, record.createdAt - 120_000);
+    if (!response) {
+      return { status: 'waiting', ...base, guardian: record.guardian, expiresAt: new Date(record.expiresAt).toISOString() };
+    }
+    if (response.decision === 'rejected' || !response.signature) {
+      await this._guardianRequests.save({ ...record, status: 'rejected', ...(response.reason ? { rejectionReason: response.reason } : {}) });
+      return { status: 'rejected', ...base, ...(response.reason ? { reason: response.reason } : {}) };
+    }
+    const rails = await readGuardrails(this.publicClient, requireAddress(this.addresses, 'guardianModule'), record.account);
+    if (!(await isGuardianSignature(record.userOpHash, response.signature, rails.guardian))) {
+      throw new AzethError(
+        `The approval for "${requestId}" carries a signature that is not from the account's guardian (${rails.guardian}). Nothing was sent.`,
+        'UNAUTHORIZED', { requestId },
+      );
+    }
+    const signed = { ...op, signature: combineCosignedSignature(record.ownerSignature, response.signature) } as UserOperation<'0.7'>;
+    const sac = await this._getSmartAccountClient(record.account);
+    const txHash = await submitSignedOperation(sac as unknown as AzethOperationClient, this.publicClient, signed, {
+      guardianModule: this.addresses.guardianModule || undefined,
+      callValue: BigInt(record.callValue),
+    });
+    await this._guardianRequests.save({ ...record, status: 'submitted', txHash });
+    return { status: 'submitted', ...base, txHash };
+  }
+
+  /** Guardian side: the co-signature requests in this key's XMTP inbox, each checked by
+   *  {@link reviewGuardianRequest} (the hash recomputed from the operation, the call decoded, this key's role
+   *  on-chain). The signing key is the configured guardian key when it is the account's guardian, else this kit's
+   *  own key when that is (a key that owns other accounts may guard this one). */
+  async listGuardianRequests(): Promise<InboxGuardianRequest[]> {
+    this._requireNotDestroyed();
+    const messaging = await this._ensureMessaging();
+    const conversations = await messaging.getConversations();
+    const self = this.address.toLowerCase();
+    const found = new Map<string, { request: GuardianApprovalRequest; from: string; answered?: 'approved' | 'rejected' }>();
+    const answers = new Map<string, GuardianApprovalResponse>();
+    for (const conv of conversations) {
+      let messages;
+      try { messages = await messaging.getMessages(conv.id, 50); } catch { continue; }
+      for (const msg of messages) {
+        const response = tryParseGuardianResponse(msg.content);
+        if (response) { answers.set(response.requestId, response); continue; }
+        const request = tryParseGuardianRequest(msg.content);
+        if (!request || msg.sender.toLowerCase() === self || found.has(request.requestId)) continue;
+        found.set(request.requestId, { request, from: conv.peerAddress });
+      }
+    }
+    const out: InboxGuardianRequest[] = [];
+    for (const { request, from } of found.values()) {
+      const review = await this._reviewAsGuardian(request, from);
+      const answer = answers.get(request.requestId);
+      out.push({ request, from, review, ...(answer ? { answered: answer.decision } : {}) });
+    }
+    return out;
+  }
+
+  /** Guardian side: approve one request — only when the check passes — and send the signature to the requester.
+   *  @throws AzethError INVALID_INPUT (not found), UNAUTHORIZED (the check failed: nothing signed) */
+  async approveGuardianRequest(requestId: string): Promise<{ requestId: string; sentTo: string; review: InboxGuardianRequest['review'] }> {
+    const entry = await this._findInboxRequest(requestId);
+    const signer = this._guardianSignerFor(entry.review.guardian);
+    if (!signer) throw new AzethError(`Refusing to sign: ${entry.review.problems.join(' ') || 'no key of this client is the guardian.'}`, 'UNAUTHORIZED', { requestId });
+    const signature = await signGuardianApproval(entry.review, signer);
+    const response: GuardianApprovalResponse = { type: 'azeth:guardian_response', version: '1.0', requestId, decision: 'approved', signature };
+    const messaging = await this._ensureMessaging();
+    await messaging.sendMessage({ to: entry.from as `0x${string}`, content: JSON.stringify(response) });
+    return { requestId, sentTo: entry.from, review: entry.review };
+  }
+
+  /** Guardian side: reject one request (sends the rejection to the requester; nothing is signed). */
+  async rejectGuardianRequest(requestId: string, reason?: string): Promise<{ requestId: string; sentTo: string; review: InboxGuardianRequest['review'] }> {
+    const entry = await this._findInboxRequest(requestId);
+    const response: GuardianApprovalResponse = { type: 'azeth:guardian_response', version: '1.0', requestId, decision: 'rejected', ...(reason ? { reason } : {}) };
+    const messaging = await this._ensureMessaging();
+    await messaging.sendMessage({ to: entry.from as `0x${string}`, content: JSON.stringify(response) });
+    return { requestId, sentTo: entry.from, review: entry.review };
+  }
+
   /** Discover a service for a capability and pay it in one call.
    *
    *  Given a capability (e.g., "price-feed"), discovers services (ranked by this account's
@@ -1567,6 +1943,73 @@ export class AzethKit {
 
     this._smartAccountClients.set(key, client);
     return client;
+  }
+
+  /** Operation context of one account: chain reads plus one-call UserOperations (pre-flighted). */
+  private async _accountOperationContext(account: `0x${string}`): Promise<AccountOperationContext> {
+    const guardianModule = requireAddress(this.addresses, 'guardianModule');
+    return {
+      publicClient: this.publicClient,
+      guardianModule,
+      sendOperation: async (call) => (await this._getSmartAccountClient(account)).sendTransaction({
+        to: call.to, value: call.value ?? 0n, data: call.data ?? '0x',
+      }),
+    };
+  }
+
+  /** Client that prepares operations for a guardian that signs elsewhere (longer window, local estimate). */
+  private async _getExternalGuardianClient(smartAccountAddress: `0x${string}`): Promise<AzethSmartAccountClient> {
+    const key = smartAccountAddress.toLowerCase();
+    const cached = this._externalGuardianClients.get(key);
+    if (cached) return cached;
+    const client = await createAzethSmartAccountClient({
+      publicClient: this.publicClient,
+      walletClient: this.walletClient,
+      smartAccountAddress,
+      bundlerUrl: this._bundlerUrl,
+      paymasterUrl: this._paymasterUrl,
+      paymasterPolicy: this._paymasterPolicy,
+      serverUrl: this.serverUrl,
+      guardianModule: this.addresses.guardianModule || undefined,
+      externalGuardianCosign: true,
+      operationValiditySeconds: GUARDIAN_REQUEST_VALIDITY_SECONDS,
+    });
+    this._externalGuardianClients.set(key, client);
+    return client;
+  }
+
+  /** The key of this client that is `guardian` (the configured guardian key first, then the own key), or undefined. */
+  private _guardianSignerFor(guardian: `0x${string}` | undefined): PrivateKeyAccount | undefined {
+    if (!guardian) return undefined;
+    const candidates: PrivateKeyAccount[] = [];
+    if (this._guardianKey) candidates.push(privateKeyToAccount(this._guardianKey));
+    candidates.push(privateKeyToAccount(bytesToHex(this._privateKeyBytes) as `0x${string}`));
+    return candidates.find((c) => getAddress(c.address) === getAddress(guardian));
+  }
+
+  /** Review a request as this client's guardian key (see listGuardianRequests). */
+  private async _reviewAsGuardian(request: GuardianApprovalRequest, from: string): Promise<InboxGuardianRequest['review']> {
+    const guardianModule = requireAddress(this.addresses, 'guardianModule');
+    let onChainGuardian: `0x${string}` | undefined;
+    try {
+      onChainGuardian = getAddress((await readGuardrails(this.publicClient, guardianModule, getAddress(request.account))).guardian);
+    } catch { onChainGuardian = undefined; }
+    const signer = this._guardianSignerFor(onChainGuardian)?.address
+      ?? (this._guardianKey ? privateKeyToAccount(this._guardianKey).address : this.address);
+    const tokens = [{ address: TOKENS[this.chainName].USDC, symbol: 'USDC', decimals: 6 }];
+    const review = await reviewGuardianRequest(this.publicClient, guardianModule, request, signer, tokens);
+    if (review.owner && /^0x[0-9a-fA-F]{40}$/.test(from) && getAddress(from) !== review.owner) {
+      review.problems.push(`The request was sent by ${from}, not by the account's owner ${review.owner}.`);
+      review.verified = false;
+    }
+    return review;
+  }
+
+  private async _findInboxRequest(requestId: string): Promise<InboxGuardianRequest> {
+    this._requireNotDestroyed();
+    const entry = (await this.listGuardianRequests()).find((r) => r.request.requestId === requestId);
+    if (!entry) throw new AzethError(`Guardian request "${requestId}" was not found in this inbox.`, 'INVALID_INPUT', { requestId });
+    return entry;
   }
 
   /** Payment slot manager of a smart account (reserved x402 slots), created lazily. */
