@@ -6,8 +6,6 @@ import {
   bytesToHex,
   encodeFunctionData,
   getAddress,
-  pad,
-  toHex,
   type PublicClient,
   type WalletClient,
   type Chain,
@@ -20,16 +18,20 @@ import {
   AzethError,
   AZETH_CONTRACTS,
   SUPPORTED_CHAINS,
+  TOKENS,
+  arcTestnetChain,
+  classifyProtection,
+  defaultSpendingLimitsUSD,
+  hasHostedServer,
+  resolveProtectionAddresses,
+  spendingLimitsToWad,
+  type ProtectionClassification,
   type SupportedChainName,
   type AzethContractAddresses,
   type RegistryEntry,
   type DiscoveryParams,
   type PaymentAgreement,
   type MessageHandler,
-  type OnChainOpinion,
-  type WeightedReputation,
-  type ActiveOpinion,
-  type OpinionEntry,
   type XMTPConfig,
   type XMTPConversation,
   type XMTPMessage,
@@ -38,51 +40,51 @@ import { validateAddress, validateUrl, validatePositiveAmount } from './utils/va
 import { resolveAddresses, requireAddress } from './utils/addresses.js';
 import { withRetry } from './utils/retry.js';
 import { AzethFactoryAbi, GuardianModuleAbi, PaymentAgreementModuleAbi, TrustRegistryModuleAbi } from '@azeth/common/abis';
-import { createAccount, getAccountAddress, type CreateAccountParams, type CreateAccountResult } from './account/create.js';
+import { createAccount, getAccountAddress, resolveCreateAccountParams, type CreateAccountParams, type CreateAccountResult } from './account/create.js';
 import { createAccountGasless } from './account/gasless.js';
 import { setTokenWhitelist as setTokenWhitelistFn, setProtocolWhitelist as setProtocolWhitelistFn } from './account/guardian.js';
+import { getAccountProtection as getAccountProtectionFn, type AccountProtection } from './account/protection.js';
 import { getBalance, getAllBalances, type BalanceResult } from './account/balance.js';
 import type { AggregatedBalanceResult } from '@azeth/common';
 import { transfer, type TransferParams, type TransferResult } from './account/transfer.js';
 import { getHistory, type HistoryParams, type TransactionRecord, type HistoryResult } from './account/history.js';
 import { deposit, type DepositParams, type DepositResult } from './account/deposit.js';
-import { registerOnRegistry, updateMetadata, updateMetadataBatch, buildAgentURI, type RegisterParams, type RegisterResult, type MetadataUpdate } from './registry/register.js';
+import { registerOnRegistry, updateMetadata, updateMetadataBatch, type RegisterParams, type RegisterResult, type MetadataUpdate } from './registry/register.js';
 import {
-  submitOpinion as submitOnChainOpinion,
-  getWeightedReputation as getWeightedRep,
-  getNetPaid as getNetPaidFn,
-  getTotalNetPaidUSD as getTotalNetPaidUSDFn,
-  getActiveOpinion as getActiveOpinionFn,
-  readOpinion as readOnChainOpinion,
-} from './reputation/opinion.js';
+  rate as rateFn,
+  withdrawRating as withdrawRatingFn,
+  respondToRating as respondToRatingFn,
+  getRating as getRatingFn,
+  getSellerReputation as getSellerReputationFn,
+  verifySellerReputation as verifySellerReputationFn,
+  type RateParams,
+  type RespondParams,
+  type RatingRecord,
+  type ReputationReadOptions,
+  type SellerReportJson,
+  type VerifiedReputation,
+} from './reputation/ratings.js';
 import { discoverServices, getRegistryEntry } from './registry/discover.js';
 import { fetch402, type Fetch402Options, type Fetch402Result, type SmartAccountTransferCallback } from './payments/x402.js';
-import { smartFetch402 as smartFetch402Fn, computeFeedbackValue, FAILURE_PENALTY_VALUE, type SmartFetch402Options, type SmartFetch402Result } from './payments/smart-fetch.js';
+import { smartFetch402 as smartFetch402Fn, type SmartFetch402Options, type SmartFetch402Result } from './payments/smart-fetch.js';
 import { createDefaultSsrfGuard } from './payments/ssrf-guard.js';
 import { createPaymentAgreement, getAgreement, executeAgreement, executeAgreementAsKeeper, cancelAgreement as cancelAgreementFn, findAgreementWithPayee, getAgreementCount as getAgreementCountFn, canExecutePayment as canExecutePaymentFn, getNextExecutionTime as getNextExecutionTimeFn, getAgreementData as getAgreementDataFn, type CreateAgreementParams, type AgreementResult } from './payments/agreements.js';
 import { createSignedFetch } from './auth/erc8128.js';
 import { XMTPClient, type SendMessageParams } from './messaging/xmtp.js';
 import { AzethEventEmitter, type AzethEventName, type AzethEventListener, type AzethEventMap } from './events/emitter.js';
-import { BudgetManager, type BudgetConfig, type BudgetCheckResult } from './payments/budget.js';
+import { BudgetManager, type BudgetConfig, type BudgetCheckResult, type BudgetTierInput } from './payments/budget.js';
 import { createAzethSmartAccountClient, type AzethSmartAccountClient } from './utils/userop.js';
+import { readFeeBudget, refreshFeeBudget as refreshFeeBudgetFn, type FeeBudget, type RefreshFeeBudgetResult } from './utils/operation.js';
+import { PaymentSlotManager } from './payments/slots.js';
+import { FileSlotStore, MemorySlotStore, type SlotStore } from './payments/slot-store.js';
 import type { PaymasterPolicy } from './utils/paymaster.js';
-import { buildL2UsdDeltaProof, type L2UsdDeltaProof } from './crosschain/proof-builder.js';
-import { proveL2UsdDelta as proveL2UsdDeltaFn, type ProveL2UsdDeltaResult } from './crosschain/prove.js';
-import {
-  getProvenNetPaidUSD as getProvenNetPaidUSDFn,
-  getAggregateNetPaidUSD as getAggregateNetPaidUSDFn,
-  getProvenDelta as getProvenDeltaFn,
-  getCrossChainReputation as getCrossChainReputationFn,
-  type ProvenDeltaResult,
-  type CrossChainReputationResult,
-} from './crosschain/read.js';
-
-/** viem Chain objects per supported chain name (shared by create() and the lazy L1/L2 clients) */
+/** viem Chain objects per supported chain name */
 const VIEM_CHAINS: Record<SupportedChainName, Chain> = {
   base,
   baseSepolia,
   ethereumSepolia: ethereumSepoliaChain,
   ethereum: ethereumChain,
+  arcTestnet: arcTestnetChain,
 };
 
 export interface AzethKitConfig {
@@ -96,12 +98,17 @@ export interface AzethKitConfig {
   serverUrl?: string;
   /** ERC-4337 bundler URL for UserOperation submission.
    *  Required for state-changing smart account operations (transfers, payments, reputation).
-   *  Resolution: explicit value > AZETH_BUNDLER_URL env > SUPPORTED_CHAINS default > error.
+   *  A bundler URL serves ONE chain — pass the bundler of `chain`.
+   *  Resolution: explicit value > AZETH_BUNDLER_URL_<CHAIN> env (e.g. AZETH_BUNDLER_URL_ETH_SEPOLIA) >
+   *  AZETH_BUNDLER_URL env (only when `chain` is the default chain: AZETH_CHAIN, or baseSepolia when unset) >
+   *  SUPPORTED_CHAINS default + PIMLICO_API_KEY > error. An explicit URL that serves another chain is refused
+   *  before the first operation (INVALID_INPUT).
    *  Get a free key at https://dashboard.pimlico.io or https://portal.cdp.coinbase.com. */
   bundlerUrl?: string;
   /** ERC-4337 paymaster URL for gas sponsorship (optional).
    *  When provided, the paymaster will sponsor gas for UserOperations.
-   *  Resolution: explicit value > AZETH_PAYMASTER_URL env > SUPPORTED_CHAINS default.
+   *  Resolution: explicit value > AZETH_PAYMASTER_URL_<CHAIN> env > AZETH_PAYMASTER_URL env (default chain
+   *  only, as for the bundler) > SUPPORTED_CHAINS default.
    *  When not configured, UserOps use self-paid gas (no single point of failure). */
   paymasterUrl?: string;
   /** Client-side sponsorship policy for paymaster gas sponsorship (optional).
@@ -124,18 +131,12 @@ export interface AzethKitConfig {
    *  to every UserOperation, enabling operations that exceed standard spending limits.
    *  Must be explicitly set to `true` — defaults to `false` (guardian must confirm via XMTP). */
   guardianAutoSign?: boolean;
-  /** L1 chain hosting TrustL2Reader (cross-chain reputation verification).
-   *  Default: 'ethereumSepolia' when chain ∈ {baseSepolia, ethereumSepolia}, else 'ethereum'. */
-  l1Chain?: SupportedChainName;
-  /** RPC for the L1 verification chain. Default: SUPPORTED_CHAINS[l1Chain].rpcDefault. */
-  l1RpcUrl?: string;
-  /** ARCHIVE RPC for the L2 (eth_getProof at the ~7-day-old anchor block — public RPCs reject this).
-   *  Serves the kit's own chain. On a kit connected to the L1 chain (which has no L2 of its own),
-   *  an explicit value here serves the L2 named by the `chainId` passed to
-   *  buildCrossChainProof/proveCrossChainReputation — the endpoint's eth_chainId is verified
-   *  against the requested chain before any proof data is read.
-   *  Default: config.rpcUrl, then chain default; proof building will likely fail without a true archive endpoint. */
-  l2ArchiveRpcUrl?: string;
+  /** Where reserved payment-slot allocation is persisted (per account, chain and token). Default: in memory.
+   *  Short-lived processes (one client per call) must pass a persistent store such as `FileSlotStore`, or the
+   *  retry rule (a retry re-sends the same signed payment) cannot work across calls. */
+  slotStore?: SlotStore;
+  /** Shorthand for `slotStore: new FileSlotStore(slotStoreDir)` (ignored when `slotStore` is set). */
+  slotStoreDir?: string;
 }
 
 /** Simplified account creation — auto-fills owner, guardrails, and wraps into registry.
@@ -151,28 +152,27 @@ export interface SimpleCreateAccountParams {
   capabilities?: string[];
   /** Service endpoint URL */
   endpoint?: string;
-  /** Max per-transaction amount in USD (default: 100) */
+  /** Max per-transaction amount in USD; fractions down to $0.000001 are kept exactly
+   *  (default: 100 on testnets, 50 on mainnets). Guardian tier: 5x. */
   maxTxAmountUSD?: number;
-  /** Daily spending limit in USD (default: 1000) */
+  /** Spending limit in USD for any 24 hours (rolling; default: 1000 on testnets, 500 on mainnets). Guardian tier: 5x. */
   dailySpendLimitUSD?: number;
-  /** Guardian address for co-signing high-value txs (default: self-guardian) */
+  /** Guardian address for co-signing high-value txs (default: the owner, which makes the account
+   *  UNPROTECTED; see `protection` in the result) */
   guardian?: `0x${string}`;
-  /** Emergency withdrawal destination (default: owner) */
+  /** Emergency withdrawal destination (default: the owner, which makes the account UNPROTECTED) */
   emergencyWithdrawTo?: `0x${string}`;
 }
 
-/** Simplified opinion — rating from -100 to 100, auto-converts to WAD format */
-export interface SimpleOpinion {
-  /** Target service's ERC-8004 token ID */
-  serviceTokenId: bigint;
-  /** Rating from -100 to 100 (supports decimals like 85.5) */
-  rating: number;
-  /** Primary categorization tag (default: 'quality') */
-  tag1?: string;
-  /** Secondary categorization tag (default: '') */
-  tag2?: string;
-  /** Service endpoint being rated */
-  endpoint?: string;
+/** Result of `AzethKit.createAccount()`: the created account plus its protection classification
+ *  (`level: 'unprotected'` when the guardian or emergency address is the owner, or the emergency
+ *  address is the account itself; the owner key alone can then move all funds). */
+export type KitCreateAccountResult = CreateAccountResult & { protection: ProtectionClassification };
+
+/** Attach the protection classification of the guardrails just deployed. */
+function withProtection(result: CreateAccountResult, params: CreateAccountParams): KitCreateAccountResult {
+  const { guardian, emergencyWithdrawTo } = params.guardrails;
+  return { ...result, protection: classifyProtection({ owner: params.owner, account: result.account, guardian, emergencyWithdrawTo }) };
 }
 
 /** Result from pay() — fetch402 result with auto-parsed response body */
@@ -193,7 +193,9 @@ export interface PayResult {
   settlementVerified: boolean;
   /** How access was obtained — see Fetch402Result.paymentMethod.
    *  'agreement' = access granted via an active on-chain payment agreement. */
-  paymentMethod: 'x402' | 'smart-account' | 'session' | 'agreement' | 'none';
+  paymentMethod: 'x402' | 'smart-account' | 'smart-account-slot' | 'session' | 'agreement' | 'none';
+  /** Slot details when the payment used a reserved payment slot. */
+  slot?: { batchId: bigint; index: bigint; reused: boolean; reservationTxHash?: `0x${string}`; note?: string };
 }
 
 /** AzethKit -- Trust Infrastructure SDK for the Machine Economy
@@ -207,10 +209,8 @@ export interface PayResult {
  *  - publishService: Register on the trust registry
  *  - discoverServices: Find services by capability + reputation
  *  - createPaymentAgreement: Set up recurring payments
- *  - submitOpinion: Submit reputation opinion for a service
- *  - getWeightedReputation: Get payment-weighted reputation for an agent
- *  - getNetPaid: Get net payment delta with a counterparty
- *  - getActiveOpinion: Check active opinion for an agent
+ *  - rate / withdrawRating / respondToRating: ratings through the ReputationModule
+ *  - getReputation / verifyReputation: a seller's standing under the open rule rep-v2.1
  *  - sendMessage: Send XMTP encrypted messages
  *  - onMessage: Listen for incoming messages
  *  - canReach: Check if an address is reachable on XMTP
@@ -233,7 +233,7 @@ export class AzethKit {
   /** H-2 fix: Private key stored as Uint8Array for proper zeroing in destroy() */
   private _privateKeyBytes: Uint8Array;
   /** MEDIUM-7 fix: Track destroyed state to prevent use-after-destroy.
-   *  H-6 fix (Audit #8): All state-changing methods now check this flag. */
+   *  H-6 fix (internal review #8): All state-changing methods now check this flag. */
   private _destroyed = false;
   private readonly _xmtpConfig: XMTPConfig | undefined;
   private _messaging: XMTPClient | null = null;
@@ -261,25 +261,10 @@ export class AzethKit {
    *  Guardian changes require a 24h on-chain timelock, so a per-instance cache
    *  cannot go stale within a kit's lifetime in any practical scenario. */
   private readonly _selfGuardianCache: Map<string, boolean> = new Map();
-
-  /** L1 chain hosting TrustL2Reader (cross-chain reputation verification) */
-  private readonly _l1ChainName: SupportedChainName;
-  /** Resolved RPC URL for the L1 verification chain */
-  private readonly _l1RpcUrl: string;
-  /** Resolved ARCHIVE RPC URL for L2 proof building (eth_getProof at the anchor block) */
-  private readonly _l2ArchiveRpcUrl: string;
-  /** Whether `config.l2ArchiveRpcUrl` was set explicitly (vs falling back to rpcUrl/chain default).
-   *  Only an explicit value may serve a chain other than the kit's own (L1-connected kits). */
-  private readonly _l2ArchiveRpcUrlExplicit: boolean;
-  /** Explicit trustL2Reader override from config.contractAddresses (applies to the L1 lookup) */
-  private readonly _trustL2ReaderOverride: `0x${string}` | undefined;
-  /** Lazily created L1 public client (TrustL2Reader reads + proof simulation) */
-  private _l1PublicClient: PublicClient<Transport, Chain> | null = null;
-  /** Lazily created L1 wallet client (plain-EOA proof broadcast — requires L1 ETH) */
-  private _l1WalletClient: WalletClient<Transport, Chain, Account> | null = null;
-  /** Lazily created L2 archive clients (proof building at the anchor block), keyed by L2 chain id —
-   *  per-chain so an explicit `chainId` never silently reads proof data from the wrong chain */
-  private readonly _l2ProofClients: Map<bigint, PublicClient<Transport, Chain>> = new Map();
+  /** Persisted reserved-slot allocation (memory by default; MCP/CLI pass a FileSlotStore). */
+  private readonly _slotStore: SlotStore;
+  /** Payment slot managers per smart account. */
+  private readonly _slotManagers: Map<string, PaymentSlotManager> = new Map();
 
   private constructor(
     address: `0x${string}`,
@@ -296,11 +281,7 @@ export class AzethKit {
     paymasterPolicy?: PaymasterPolicy,
     guardianKey?: `0x${string}`,
     guardianAutoSign?: boolean,
-    l1ChainName?: SupportedChainName,
-    l1RpcUrl?: string,
-    l2ArchiveRpcUrl?: string,
-    trustL2ReaderOverride?: `0x${string}`,
-    l2ArchiveRpcUrlExplicit?: boolean,
+    slotStore?: SlotStore,
   ) {
     this.address = address;
     this.chainName = chainName;
@@ -317,12 +298,7 @@ export class AzethKit {
     this._paymasterPolicy = paymasterPolicy;
     this._guardianKey = guardianKey;
     this._guardianAutoSign = guardianAutoSign === true;
-    this._l1ChainName = l1ChainName
-      ?? (chainName === 'baseSepolia' || chainName === 'ethereumSepolia' ? 'ethereumSepolia' : 'ethereum');
-    this._l1RpcUrl = l1RpcUrl ?? SUPPORTED_CHAINS[this._l1ChainName]?.rpcDefault ?? '';
-    this._l2ArchiveRpcUrl = l2ArchiveRpcUrl ?? SUPPORTED_CHAINS[chainName]?.rpcDefault ?? '';
-    this._l2ArchiveRpcUrlExplicit = l2ArchiveRpcUrlExplicit === true;
-    this._trustL2ReaderOverride = trustL2ReaderOverride;
+    this._slotStore = slotStore ?? new MemorySlotStore();
   }
 
   /** Create an AzethKit instance from a private key
@@ -388,11 +364,7 @@ export class AzethKit {
       config.paymasterPolicy,
       config.guardianKey,
       config.guardianAutoSign,
-      config.l1Chain,
-      config.l1RpcUrl,
-      config.l2ArchiveRpcUrl ?? config.rpcUrl,
-      config.contractAddresses?.trustL2Reader,
-      Boolean(config.l2ArchiveRpcUrl),
+      config.slotStore ?? (config.slotStoreDir ? new FileSlotStore(config.slotStoreDir) : undefined),
     );
   }
 
@@ -420,7 +392,7 @@ export class AzethKit {
   // Account operations
   // ──────────────────────────────────────────────
 
-  /** H-6 fix (Audit #8): Guard all state-changing methods against use-after-destroy.
+  /** H-6 fix (internal review #8): Guard all state-changing methods against use-after-destroy.
    *  After destroy(), the walletClient may still hold a working key copy in memory.
    *  This prevents accidental operations on a "destroyed" instance. */
   private _requireNotDestroyed(): void {
@@ -537,25 +509,29 @@ export class AzethKit {
    *    registry: { name: 'WeatherOracle', entityType: 'service', ... },
    *  });
    *  ```
+   *
+   *  Simplified params default the guardian and emergency address to the owner; the result's
+   *  `protection` reports such an account as 'unprotected' (no console output).
+   *  @throws AzethError INVALID_INPUT for a non-positive, non-finite or sub-micro-dollar cap,
+   *    or a malformed guardian / emergency address
    */
-  async createAccount(params: CreateAccountParams | SimpleCreateAccountParams): Promise<CreateAccountResult> {
+  async createAccount(params: CreateAccountParams | SimpleCreateAccountParams): Promise<KitCreateAccountResult> {
     this._requireNotDestroyed();
 
     let fullParams: CreateAccountParams;
     if ('owner' in params) {
       fullParams = params;
     } else {
-      const maxTx = params.maxTxAmountUSD ?? 100;
-      const dailyLimit = params.dailySpendLimitUSD ?? 1000;
+      const defaults = defaultSpendingLimitsUSD(this.chainName);
+      const { guardian, emergencyWithdrawTo } = resolveProtectionAddresses({
+        owner: this.address, guardian: params.guardian, emergencyWithdrawTo: params.emergencyWithdrawTo,
+      });
       fullParams = {
         owner: this.address,
         guardrails: {
-          maxTxAmountUSD: BigInt(Math.round(maxTx)) * 10n ** 18n,
-          dailySpendLimitUSD: BigInt(Math.round(dailyLimit)) * 10n ** 18n,
-          guardianMaxTxAmountUSD: BigInt(Math.round(maxTx * 5)) * 10n ** 18n,
-          guardianDailySpendLimitUSD: BigInt(Math.round(dailyLimit * 5)) * 10n ** 18n,
-          guardian: params.guardian ?? this.address,
-          emergencyWithdrawTo: params.emergencyWithdrawTo ?? this.address,
+          ...spendingLimitsToWad(params.maxTxAmountUSD ?? defaults.maxTxUSD, params.dailySpendLimitUSD ?? defaults.dailyUSD),
+          guardian,
+          emergencyWithdrawTo,
         },
         registry: {
           name: params.name,
@@ -567,28 +543,18 @@ export class AzethKit {
       };
     }
 
+    // Resolve salt, whitelists and agent URI ONCE: the address commits to owner, salt, guardrails and
+    // the initial whitelists, so the relay path and the direct fallback must submit identical values.
+    const resolved = await resolveCreateAccountParams(this.publicClient, this.addresses, fullParams);
+
     // Try gasless creation via relay first (if serverUrl is configured).
     // The relay pays gas using createAccountWithSignature. Falls back to direct tx
     // if relay is unavailable (503), rate-limited (429), or any network error occurs.
-    if (this.serverUrl) {
-      // Pre-compute salt and agentURI (same logic as create.ts) so both paths are consistent
-      let salt: `0x${string}`;
-      if (fullParams.salt) {
-        salt = fullParams.salt;
-      } else {
-        const existing = await withRetry(() => this.publicClient.readContract({
-          address: requireAddress(this.addresses, 'factory'),
-          abi: AzethFactoryAbi,
-          functionName: 'getAccountsByOwner',
-          args: [fullParams.owner],
-        })) as readonly `0x${string}`[];
-        salt = pad(toHex(existing.length), { size: 32 });
-      }
-      const agentURI = fullParams.registry ? buildAgentURI(fullParams.registry) : '';
-
+    // Chains the hosted server does not serve (Arc testnet) go straight to the direct path.
+    if (this.serverUrl && hasHostedServer(this.chainName)) {
       const gaslessResult = await createAccountGasless(
         this.publicClient, this.walletClient, this.addresses,
-        fullParams, this.serverUrl, this.chainName, salt, agentURI,
+        resolved, this.serverUrl, this.chainName,
       );
       if (gaslessResult) {
         if (!this._smartAccounts) {
@@ -596,25 +562,38 @@ export class AzethKit {
         } else {
           this._smartAccounts.push(gaslessResult.account);
         }
-        return gaslessResult;
+        return withProtection(gaslessResult, fullParams);
       }
-      // Relay failed — pass pre-computed salt to avoid duplicate RPC call in fallback
-      fullParams.salt = salt;
     }
 
-    const result = await createAccount(this.publicClient, this.walletClient, this.addresses, fullParams);
+    const result = await createAccount(this.publicClient, this.walletClient, this.addresses, resolved);
     // Cache the newly created account
     if (!this._smartAccounts) {
       this._smartAccounts = [result.account];
     } else {
       this._smartAccounts.push(result.account);
     }
-    return result;
+    return withProtection(result, fullParams);
   }
 
-  /** Compute the deterministic address for an account without deploying */
-  async getAccountAddress(salt: `0x${string}`): Promise<`0x${string}`> {
-    return getAccountAddress(this.publicClient, this.addresses, this.address, salt);
+  /** Compute the address an account will have, without deploying it (the factory's `getAddress`).
+   *
+   *  The address commits to owner, salt AND the initial configuration: the guardrails (limits,
+   *  guardian tiers, guardian, emergency address) and the initial protocol and token whitelists.
+   *  The same owner and salt with different limits, guardian or emergency address give a different
+   *  address. It matches on another chain only if every one of these values is identical (token addresses
+   *  differ between chains, so the default token list gives a different address on each chain); never send
+   *  funds to an address on a chain where the account has not been created. Pass the same
+   *  parameters you will pass to `createAccount` (full form); omitted salt / whitelists are filled
+   *  in exactly as `createAccount` fills them (salt = number of existing accounts, default token
+   *  whitelist of this chain), so the prediction matches the account that call would create.
+   *  @throws AzethError NETWORK_ERROR when the factory read fails */
+  async getAccountAddress(params: Omit<CreateAccountParams, 'owner'> & { owner?: `0x${string}` }): Promise<`0x${string}`> {
+    this._requireNotDestroyed();
+    const resolved = await resolveCreateAccountParams(this.publicClient, this.addresses, {
+      ...params, owner: params.owner ?? this.address,
+    });
+    return getAccountAddress(this.publicClient, this.addresses, resolved);
   }
 
   /** Transfer ETH or ERC-20 tokens from a smart account to another address.
@@ -752,6 +731,43 @@ export class AzethKit {
   // Guardian management
   // ──────────────────────────────────────────────
 
+  /** Read an account's owner, guardian and emergency address from the chain and classify it ('unprotected' =
+   *  the owner key alone can move all funds; simplified createAccount() params default both to the owner).
+   *  @param account - Optional: specific smart account (defaults to first) */
+  async getAccountProtection(account?: `0x${string}`): Promise<AccountProtection> {
+    this._requireNotDestroyed();
+    return getAccountProtectionFn(this.publicClient, this.addresses, account ?? await this.resolveSmartAccount());
+  }
+
+  /** Read the account's native gas-fee budget for any 24 hours. Validation refuses an operation whose
+   *  worst-case fee exceeds the remaining budget (gas fees have their own budget: a budget per 24 hours, set at one tenth of
+   *  the daily limit when the limits are set, in native units at the
+   *  price when the limits were set). Operations sponsored by a paymaster do not use it.
+   *  @param account - Optional: specific smart account (defaults to first) */
+  async getFeeBudget(account?: `0x${string}`): Promise<FeeBudget> {
+    this._requireNotDestroyed();
+    return readFeeBudget(
+      this.publicClient,
+      requireAddress(this.addresses, 'guardianModule'),
+      account ?? await this.resolveSmartAccount(),
+    );
+  }
+
+  /** Set an account's native gas-fee budget when it reads 0 (`GuardianModule.refreshFeeBudget`). A budget of 0
+   *  means no operation that pays its own fee will validate; it can be set once the native price is fresh. This is
+   *  a direct call from the kit's key (it pays the gas; anyone may make it), simulated first.
+   *  @param account - Optional: specific smart account (defaults to first)
+   *  @throws AzethError INVALID_INPUT (budget already set, nothing sent), GUARDIAN_REJECTED (native price not fresh yet) */
+  async refreshFeeBudget(account?: `0x${string}`): Promise<RefreshFeeBudgetResult> {
+    this._requireNotDestroyed();
+    return refreshFeeBudgetFn(
+      this.publicClient,
+      this.walletClient,
+      requireAddress(this.addresses, 'guardianModule'),
+      account ?? await this.resolveSmartAccount(),
+    );
+  }
+
   /** Update the token whitelist on the GuardianModule.
    *  Tokens must be whitelisted for executor-module operations (e.g., PaymentAgreementModule).
    *
@@ -802,12 +818,13 @@ export class AzethKit {
    *
    *  @param url - Service URL to fetch
    *  @param options - Fetch options including budget overrides
-   *  @param serviceReputation - Optional reputation score (0-100) for budget tier lookup
+   *  @param serviceReputation - Optional standing of the seller for the budget tier lookup: your own-view
+   *    score ([−100, 100]) or `{ ownViewScore, avoidForNewAgents }` (see BudgetManager.resolveTier)
    */
   async fetch402(
     url: string,
     options?: Fetch402Options,
-    serviceReputation?: number,
+    serviceReputation?: BudgetTierInput,
   ): Promise<Fetch402Result> {
     this._requireNotDestroyed();
     validateUrl(url, 'url');
@@ -831,7 +848,7 @@ export class AzethKit {
         );
       }
 
-      // Audit #13 M-13 fix: Pre-payment budget tier estimate check.
+      // Internal review #13 M-13 fix: Pre-payment budget tier estimate check.
       // Advisory only — emits event if the maxAmount would exceed the tier limit.
       // The on-chain maxAmount is the hard limit; this gives early UX feedback.
       if (options?.maxAmount && serviceReputation !== undefined) {
@@ -862,9 +879,9 @@ export class AzethKit {
       }
 
       // Build smartAccountTransfer callback when smart account + bundler are available.
-      // Routes x402 payments through PaymentAgreementModule.pay() to capture
-      // protocol fees on-chain. The module validates the transferWithAuth calldata,
-      // checks guardian spending limits, executes the payment, and adds the fee.
+      // Routes x402 payments through PaymentAgreementModule.pay(token, payee, amount): the module
+      // checks the guardian limits (recordExecutorSpend), transfers to the payee from the account
+      // and adds the protocol fee. No authorisation is signed for this path.
       // Accept serverUrl as a bundler source — the server proxies bundler requests
       // via its own Pimlico key, so MCP users don't need AZETH_BUNDLER_URL.
       let smartAccountTransfer: SmartAccountTransferCallback | undefined;
@@ -880,7 +897,6 @@ export class AzethKit {
               getAddress(params.usdcAddress),
               getAddress(params.payTo),
               params.amount,
-              params.calldata,
             ],
           });
           return sac.sendTransaction({
@@ -903,6 +919,7 @@ export class AzethKit {
           secureGuard,
           smartAccount,
           smartAccountTransfer,
+          slotPayer: options?.slotPayer ?? (smartAccount && hasBundler ? this._getSlotManager(smartAccount) : undefined),
         });
       } catch (err: unknown) {
         await this.events.emit('paymentError', {
@@ -947,21 +964,30 @@ export class AzethKit {
     });
   }
 
-  /** Discover, pay, and rate a service in one call.
+  /** Release the unused slots of expired payment-slot batches (frees their room in the 24-hour window).
+   *  One UserOperation per 128 slots; `releasePaymentSlots` itself is permissionless.
+   *  @param token - Slot token (default: this chain's USDC)
+   *  @param account - Optional: specific smart account (defaults to first)
+   *  @returns transaction hashes of the release operations (empty when nothing had expired) */
+  async releasePaymentSlots(token?: `0x${string}`, account?: `0x${string}`): Promise<`0x${string}`[]> {
+    this._requireNotDestroyed();
+    const resolved = account ?? await this.resolveSmartAccount();
+    const manager = this._getSlotManager(resolved);
+    if (!manager) throw new AzethError('GuardianModule address is not configured', 'INVALID_INPUT');
+    return manager.releaseExpired(token ?? TOKENS[this.chainName].USDC);
+  }
+
+  /** Discover a service for a capability and pay it in one call.
    *
-   *  Given a capability (e.g., "price-feed"), discovers the best-reputation service,
-   *  pays for it via x402, falls back to alternatives on failure, and submits
-   *  reputation feedback automatically.
+   *  Given a capability (e.g., "price-feed"), discovers services (ranked by this account's
+   *  own view when it has payment history), pays one via x402 and falls back to
+   *  alternatives on failure. No rating is written automatically: use rate() explicitly.
    *
    *  Budget lock: Held for the entire retry sequence to prevent concurrent calls
    *  from exhausting budget between retries.
    *
-   *  Feedback lifecycle: Feedback is awaited (not fire-and-forget) so that callers
-   *  like the MCP tool can safely call destroy() after this method returns without
-   *  killing in-flight UserOps. Feedback errors are caught and never propagate.
-   *
    *  @param capability - Service capability to discover (e.g., 'price-feed', 'market-data')
-   *  @param options - Smart fetch options (minReputation, maxRetries, autoFeedback, etc.)
+   *  @param options - Smart fetch options (minReputation, maxRetries, etc.)
    */
   async smartFetch402(
     capability: string,
@@ -992,7 +1018,7 @@ export class AzethKit {
         }
       }
 
-      // Build smartAccountTransfer callback — routes through pay() for fee capture
+      // Build smartAccountTransfer callback — routes through pay(token, payee, amount) for fee capture
       let smartAccountTransfer: SmartAccountTransferCallback | undefined;
       const payModuleAddr2 = this.addresses.paymentAgreementModule;
       const hasBundler2 = !!(this._bundlerUrl || this.serverUrl);
@@ -1006,7 +1032,6 @@ export class AzethKit {
               getAddress(params.usdcAddress),
               getAddress(params.payTo),
               params.amount,
-              params.calldata,
             ],
           });
           return sac.sendTransaction({
@@ -1033,6 +1058,7 @@ export class AzethKit {
           secureGuard,
           smartAccount,
           smartAccountTransfer,
+          slotPayer: options?.slotPayer ?? (smartAccount && hasBundler2 ? this._getSlotManager(smartAccount) : undefined),
         },
         this.chainName,
       );
@@ -1053,61 +1079,10 @@ export class AzethKit {
         this.budget.recordSpend(result.amount, result.service.endpoint ?? capability);
       }
 
-      // Reputation feedback — only if we have a smart account and a payment was made.
-      // Awaited (not fire-and-forget) so destroy() is safe to call after this returns.
-      // Errors are swallowed — feedback must never fail the payment flow.
-      const autoFeedback = options?.autoFeedback ?? true;
-      if (autoFeedback && result.paymentMade && smartAccount) {
-        try {
-          const sac = await this._getSmartAccountClient(smartAccount);
-          // Submit positive feedback for the successful service
-          const feedbackValue = computeFeedbackValue(result.responseTimeMs ?? 0);
-          await this._submitSmartFeedback(sac, result.service, feedbackValue, 'quality', 'x402');
-
-          // Submit negative feedback for services that failed during routing
-          if (result.failedServices) {
-            for (const failed of result.failedServices) {
-              await this._submitSmartFeedback(sac, failed.service, FAILURE_PENALTY_VALUE, 'reliability', 'x402');
-            }
-          }
-        } catch {
-          // Feedback must never block or fail the payment result
-        }
-      }
-
+      // No automatic ratings: a rating is a public statement weighted by what this account paid (a negative one is
+      // a public complaint), so it is never written on the caller's behalf. Use rate() explicitly.
       return result;
     });
-  }
-
-  /** Submit reputation feedback for smartFetch402 routing.
-   *  Errors are swallowed — this must never fail the payment flow.
-   *
-   *  opinionURI: empty string (auto-generated opinions have no external URI)
-   *  opinionHash: zero bytes32 (no off-chain content to hash)
-   */
-  private async _submitSmartFeedback(
-    smartAccountClient: AzethSmartAccountClient,
-    service: RegistryEntry,
-    value: number,
-    tag1: string,
-    tag2: string,
-  ): Promise<void> {
-    try {
-      const opinion: OnChainOpinion = {
-        agentId: service.tokenId,
-        value: BigInt(value) * 10n ** 18n, // WAD: convert integer rating to 18-decimal
-        valueDecimals: 18,                 // WAD: always store in 18-decimal format
-        tag1,
-        tag2,
-        endpoint: service.endpoint ?? '',
-        // Auto-generated opinions: no external URI or off-chain content to reference
-        opinionURI: '',
-        opinionHash: '0x0000000000000000000000000000000000000000000000000000000000000000' as `0x${string}`,
-      };
-      await submitOnChainOpinion(this.publicClient, smartAccountClient, this.addresses, this.address, opinion);
-    } catch {
-      // Fire-and-forget semantics — never propagate
-    }
   }
 
   /** Pay for an x402-gated service and return parsed response data.
@@ -1201,6 +1176,11 @@ export class AzethKit {
     }
     if (clamped.offset !== undefined) {
       clamped.offset = Math.max(0, clamped.offset);
+    }
+    // Rank by THIS account's own view by default (rule rep-v2.1); an explicit buyer wins
+    if (!clamped.buyer && (clamped.sortByReputation || clamped.minReputation !== undefined)) {
+      const buyer = await this._smartAccountOrUndefined();
+      if (buyer) clamped.buyer = buyer;
     }
     return discoverServices(this.serverUrl, clamped);
   }
@@ -1370,251 +1350,64 @@ export class AzethKit {
   }
 
   // ──────────────────────────────────────────────
-  // Reputation
+  // Ratings and reputation (open rule rep-v2.1, docs/reputation.md)
   // ──────────────────────────────────────────────
 
-  /** Submit a reputation opinion for an agent via the ReputationModule.
-   *
-   *  Accepts either full OnChainOpinion params or simplified SimpleOpinion with a rating.
-   *  Requires a positive net USD payment from this account to the target agent.
-   *
-   *  @example Simplified:
-   *  ```typescript
-   *  await agent.submitOpinion({
-   *    serviceTokenId: service.tokenId,
-   *    rating: 85,        // -100 to 100
-   *    tag1: 'quality',   // optional
-   *  });
-   *  ```
-   *
-   *  @example Full control:
-   *  ```typescript
-   *  await agent.submitOpinion({
-   *    agentId: 1024n,
-   *    value: 85n * 10n**18n,
-   *    valueDecimals: 18,
-   *    tag1: 'quality', tag2: 'x402',
-   *    endpoint: 'https://...', opinionURI: '', opinionHash: '0x...',
-   *  });
-   *  ```
-   */
-  async submitOpinion(opinion: OnChainOpinion | SimpleOpinion): Promise<`0x${string}`> {
+  /** Rate a seller from the smart account (`ReputationModule.rate`). `value` in [−100, 100]; below 0 is a public
+   *  complaint. A live earlier rating of the same agent is replaced. The rating weighs, in any reader's view, what
+   *  this account paid the seller in the 90 days before rating; nothing paid, no weight.
+   *  @param account - Optional: specific smart account (defaults to first) */
+  async rate(params: RateParams, account?: `0x${string}`): Promise<`0x${string}`> {
     this._requireNotDestroyed();
-
-    let fullOpinion: OnChainOpinion;
-    if ('agentId' in opinion) {
-      fullOpinion = opinion;
-    } else {
-      if (opinion.rating < -100 || opinion.rating > 100) {
-        throw new AzethError('Rating must be between -100 and 100', 'INVALID_INPUT', { field: 'rating' });
-      }
-      fullOpinion = {
-        agentId: opinion.serviceTokenId,
-        value: BigInt(Math.round(opinion.rating * 1e18)),
-        valueDecimals: 18,
-        tag1: opinion.tag1 ?? 'quality',
-        tag2: opinion.tag2 ?? '',
-        endpoint: opinion.endpoint ?? '',
-        opinionURI: '',
-        opinionHash: '0x0000000000000000000000000000000000000000000000000000000000000000' as `0x${string}`,
-      };
-    }
-
-    const account = await this.resolveSmartAccount();
-    const smartAccountClient = await this._getSmartAccountClient(account);
-    return submitOnChainOpinion(
-      this.publicClient, smartAccountClient, this.addresses, this.address, fullOpinion,
-    );
+    const resolved = account ?? await this.resolveSmartAccount();
+    return rateFn(await this._getSmartAccountClient(resolved), this.addresses, params);
   }
 
-  /** Get payment-weighted reputation for an agent.
-   *
-   *  @param agentId - Target agent's ERC-8004 token ID
-   *  @param raters - Optional list of rater addresses. If omitted, defaults to empty array.
-   */
-  async getWeightedReputation(
-    agentId: bigint,
-    raters?: `0x${string}`[],
-  ): Promise<WeightedReputation> {
-    return getWeightedRep(
-      this.publicClient, this.addresses, agentId, raters ?? [],
-    );
-  }
-
-  /** Get the net payment between this account and a counterparty.
-   *
-   *  - **No token** (default): Returns total net paid in 18-decimal USD, aggregated across
-   *    all tokens via the on-chain oracle. Always >= 0. This is what the contract uses
-   *    to gate reputation opinions.
-   *  - **With token**: Returns the signed per-token delta. Positive means this account
-   *    has paid more; negative means the counterparty has paid more.
-   *
-   *  @param counterparty - The other account address
-   *  @param token - Optional token address. Omit for total USD. Use 0x0 for native ETH.
-   */
-  async getNetPaid(counterparty: `0x${string}`, token?: `0x${string}`): Promise<bigint> {
-    if (token) {
-      return getNetPaidFn(
-        this.publicClient, this.addresses, this.address, counterparty, token,
-      );
-    }
-    return getTotalNetPaidUSDFn(
-      this.publicClient, this.addresses, this.address, counterparty,
-    );
-  }
-
-  /** Get active opinion state for this account's opinion on an agent.
-   *
-   *  @param agentId - Target agent's ERC-8004 token ID
-   *  @param account - Smart account address to query. Defaults to first smart account.
-   *  @returns Active opinion index and existence flag
-   */
-  async getActiveOpinion(agentId: bigint, account?: `0x${string}`): Promise<ActiveOpinion> {
-    const smartAccount = account ?? await this.resolveSmartAccount();
-    return getActiveOpinionFn(
-      this.publicClient, this.addresses, smartAccount, agentId,
-    );
-  }
-
-  /** Read a single opinion entry from the on-chain registry */
-  async readOpinion(
-    agentId: bigint,
-    clientAddress: `0x${string}`,
-    opinionIndex: bigint,
-  ): Promise<OpinionEntry> {
-    return readOnChainOpinion(
-      this.publicClient, this.chainName, agentId, clientAddress, opinionIndex,
-    );
-  }
-
-  // ──────────────────────────────────────────────
-  // Cross-chain reputation (TrustL2Reader, L1)
-  // ──────────────────────────────────────────────
-
-  /** Build a complete MPT storage-proof bundle for the L2 net-USD payment delta
-   *  between this account and a counterparty, against the current rollup anchor.
-   *
-   *  Read-only (L1 reads + L2 archive reads); requires an archive-capable L2 RPC
-   *  (`l2ArchiveRpcUrl`) because the anchor block is ~7 days old.
-   *
-   *  @param params.counterparty - The other side of the pair
-   *  @param params.account - Defaults to this kit's resolved smart account
-   *  @param params.chainId - L2 chain id; defaults to the kit's current chain. An explicit
-   *    id resolves its own archive client (see `l2ArchiveRpcUrl`) and the endpoint's
-   *    eth_chainId is verified against it — a mismatch throws INVALID_INPUT rather than
-   *    silently reading proof data from the wrong chain.
-   */
-  async buildCrossChainProof(params: {
-    counterparty: `0x${string}`;
-    account?: `0x${string}`;
-    chainId?: bigint;
-  }): Promise<L2UsdDeltaProof> {
-    validateAddress(params.counterparty, 'counterparty');
-    if (params.account) validateAddress(params.account, 'account');
-    const chainId = this._resolveCrossChainChainId(params.chainId);
-    const account = params.account ?? await this.resolveSmartAccount();
-
-    const l2ProofClient = this._getL2ProofClient(chainId);
-    await this._verifyL2ArchiveChainId(l2ProofClient, chainId);
-
-    return buildL2UsdDeltaProof(
-      this._getL1PublicClient(),
-      l2ProofClient,
-      this._getTrustL2ReaderAddress(),
-      { chainId, accountA: account, accountB: params.counterparty },
-    );
-  }
-
-  /** Prove this account's L2 payment relationship with a counterparty on L1.
-   *
-   *  Builds the proof (unless a pre-built `proof` is supplied) and SIMULATES it.
-   *  Only submits an L1 transaction when `broadcast: true` — a plain, permissionless
-   *  EOA transaction paid in L1 ETH by the owner key (no UserOp/guardian involvement).
-   *
-   *  @param params.broadcast - default false (simulate only)
-   *  @param params.proof - pre-built bundle from buildCrossChainProof (skips the builder)
-   */
-  async proveCrossChainReputation(params: {
-    counterparty: `0x${string}`;
-    account?: `0x${string}`;
-    chainId?: bigint;
-    broadcast?: boolean;
-    proof?: L2UsdDeltaProof;
-  }): Promise<ProveL2UsdDeltaResult> {
+  /** Withdraw this account's live rating of a seller (`ReputationModule.withdraw`).
+   *  @param account - Optional: specific smart account (defaults to first) */
+  async withdrawRating(agentId: bigint, account?: `0x${string}`): Promise<`0x${string}`> {
     this._requireNotDestroyed();
-
-    const proof = params.proof ?? await this.buildCrossChainProof({
-      counterparty: params.counterparty,
-      account: params.account,
-      chainId: params.chainId,
-    });
-
-    const broadcast = params.broadcast === true;
-    return proveL2UsdDeltaFn(
-      this._getL1PublicClient(),
-      this._getTrustL2ReaderAddress(),
-      proof,
-      {
-        broadcast,
-        l1WalletClient: broadcast ? this._getL1WalletClient() : undefined,
-      },
-    );
+    const resolved = account ?? await this.resolveSmartAccount();
+    return withdrawRatingFn(await this._getSmartAccountClient(resolved), this.addresses, agentId);
   }
 
-  /** Get the L1-proven net USD `from` has paid `to` on one L2 chain (clamped ≥ 0).
-   *  @param chainId - defaults to the kit's current L2 chain id */
-  async getCrossChainNetPaid(
-    from: `0x${string}`,
-    to: `0x${string}`,
-    chainId?: bigint,
-  ): Promise<bigint> {
-    validateAddress(from, 'from');
-    validateAddress(to, 'to');
-    const resolvedChainId = this._resolveCrossChainChainId(chainId);
-    return getProvenNetPaidUSDFn(
-      this._getL1PublicClient(), this._getTrustL2ReaderAddress(), from, to, resolvedChainId,
-    );
+  /** Answer a rating about this account's own service (`ReputationModule.respond` → ERC-8004 `appendResponse`).
+   *  @param account - Optional: the seller's smart account (defaults to first) */
+  async respondToRating(params: RespondParams, account?: `0x${string}`): Promise<`0x${string}`> {
+    this._requireNotDestroyed();
+    const resolved = account ?? await this.resolveSmartAccount();
+    return respondToRatingFn(await this._getSmartAccountClient(resolved), this.addresses, params);
   }
 
-  /** Get the L1-proven net USD `from` has paid `to` aggregated across L2 chains.
-   *  @param chainIds - defaults to all chains registered on the TrustL2Reader */
-  async getCrossChainAggregateNetPaid(
-    from: `0x${string}`,
-    to: `0x${string}`,
-    chainIds?: bigint[],
-  ): Promise<bigint> {
-    validateAddress(from, 'from');
-    validateAddress(to, 'to');
-    return getAggregateNetPaidUSDFn(
-      this._getL1PublicClient(), this._getTrustL2ReaderAddress(), from, to, chainIds,
-    );
+  /** Read the ratings contract's record of a rating (`ratings(rater, agentId)`).
+   *  @param rater - Defaults to this kit's first smart account */
+  async getRating(agentId: bigint, rater?: `0x${string}`): Promise<RatingRecord> {
+    this._requireNotDestroyed();
+    return getRatingFn(this.publicClient, this.addresses, rater ?? await this.resolveSmartAccount(), agentId);
   }
 
-  /** Get the cached proven delta for a pair on one L2 chain (any input order).
-   *  @param chainId - defaults to the kit's current L2 chain id */
-  async getCrossChainProvenDelta(
-    accountA: `0x${string}`,
-    accountB: `0x${string}`,
-    chainId?: bigint,
-  ): Promise<ProvenDeltaResult> {
-    validateAddress(accountA, 'accountA');
-    validateAddress(accountB, 'accountB');
-    const resolvedChainId = this._resolveCrossChainChainId(chainId);
-    return getProvenDeltaFn(
-      this._getL1PublicClient(), this._getTrustL2ReaderAddress(), accountA, accountB, resolvedChainId,
-    );
+  /** A seller's standing as served by the Azeth server under rule rep-v2.1: this account's own view (score from
+   *  its own payment history; none without history), the public complaints and the labelled public facts
+   *  (unverified activity, never a score). The buyer defaults to this kit's first smart account; pass
+   *  `{ buyer: undefined }` explicitly for the anonymous view. */
+  async getReputation(agentId: bigint, options?: ReputationReadOptions): Promise<SellerReportJson> {
+    this._requireNotDestroyed();
+    // An explicit `buyer: undefined` asks for the anonymous view (no score)
+    const buyer = options && 'buyer' in options ? options.buyer : await this._smartAccountOrUndefined();
+    return getSellerReputationFn(this.serverUrl, agentId, { ...options, buyer });
   }
 
-  /** Composite cross-chain reputation read: per-registered-chain breakdown + total. */
-  async getCrossChainReputation(
-    from: `0x${string}`,
-    to: `0x${string}`,
-  ): Promise<CrossChainReputationResult> {
-    validateAddress(from, 'from');
-    validateAddress(to, 'to');
-    return getCrossChainReputationFn(
-      this._getL1PublicClient(), this._getTrustL2ReaderAddress(), from, to,
-    );
+  /** Recompute {@link getReputation} locally from the server's published inputs and compare with the served
+   *  result (checks the arithmetic, not the completeness of the inputs). */
+  async verifyReputation(agentId: bigint, options?: ReputationReadOptions): Promise<VerifiedReputation> {
+    this._requireNotDestroyed();
+    // An explicit `buyer: undefined` asks for the anonymous view (no score)
+    const buyer = options && 'buyer' in options ? options.buyer : await this._smartAccountOrUndefined();
+    return verifySellerReputationFn(this.serverUrl, agentId, { ...options, buyer });
+  }
+
+  private async _smartAccountOrUndefined(): Promise<`0x${string}` | undefined> {
+    try { return await this.resolveSmartAccount(); } catch { return undefined; }
   }
 
   // ──────────────────────────────────────────────
@@ -1719,18 +1512,12 @@ export class AzethKit {
     }
     // H-2 fix: Zero the private key bytes in-place (Uint8Array.fill mutates the buffer)
     this._privateKeyBytes.fill(0);
-    // H-6 fix (Audit #8): walletClient retains its own internal copy of the key.
+    // H-6 fix (internal review #8): walletClient retains its own internal copy of the key.
     // Nulling it ensures subsequent calls throw rather than silently succeeding.
     // Note: JS strings are immutable and cannot be reliably zeroed — zeroing of
     // _privateKeyBytes is best-effort defense-in-depth, not a guarantee.
     (this as Record<string, unknown>)['walletClient'] = null;
-    // H-6 pattern (cross-chain): _l1WalletClient wraps its own privateKeyToAccount-derived
-    // signer built from the same key bytes — null it so no working signer object survives
-    // destroy(). _smartAccountClients wrap the owner signer the same way. Public clients
-    // hold no key material but are dropped for symmetry.
-    this._l1WalletClient = null;
-    this._l1PublicClient = null;
-    this._l2ProofClients.clear();
+    // _smartAccountClients wrap the owner signer: drop them so no working signer object survives destroy().
     this._smartAccountClients.clear();
   }
 
@@ -1758,7 +1545,7 @@ export class AzethKit {
     // Self-guardian fast path: when no explicit auto-sign guardian is configured and
     // the account's on-chain guardian IS the owner EOA, the owner signature doubles
     // as the guardian signature. Auto-appending it unblocks guardian-tier operations
-    // (batch executions, guardrail changes, stale-oracle transfers) with zero security
+    // (above-standard-limit transfers, whitelist additions, stale-price transfers) with zero security
     // change — the caller already holds the only key the guardian check verifies.
     const selfGuardianCosign = guardianKey ? false : await this._isSelfGuardianAccount(smartAccountAddress);
 
@@ -1774,10 +1561,35 @@ export class AzethKit {
       // Pass serverUrl so the bundler URL resolution can fall back to the
       // Azeth server's bundler proxy on testnet (zero-friction onboarding).
       serverUrl: this.serverUrl,
+      // Lets the pre-flight check the account's native gas-fee budget before sending.
+      guardianModule: this.addresses.guardianModule || undefined,
     });
 
     this._smartAccountClients.set(key, client);
     return client;
+  }
+
+  /** Payment slot manager of a smart account (reserved x402 slots), created lazily. */
+  private _getSlotManager(smartAccountAddress: `0x${string}`): PaymentSlotManager | undefined {
+    const guardianModule = this.addresses.guardianModule;
+    if (!guardianModule) return undefined;
+    const key = smartAccountAddress.toLowerCase();
+    const cached = this._slotManagers.get(key);
+    if (cached) return cached;
+    const manager = new PaymentSlotManager({
+      publicClient: this.publicClient,
+      walletClient: this.walletClient,
+      account: smartAccountAddress,
+      guardianModule,
+      priceOracle: this.addresses.priceOracle || undefined,
+      store: this._slotStore,
+      sendOperation: async (call) => (await this._getSmartAccountClient(smartAccountAddress)).sendTransaction({
+        to: call.to, value: call.value ?? 0n, data: call.data ?? '0x',
+      }),
+      onEvent: (event) => this.events.emit('paymentSlot', event),
+    });
+    this._slotManagers.set(key, manager);
+    return manager;
   }
 
   /** True when the account's on-chain guardian equals the owner EOA (self-guardian).
@@ -1813,141 +1625,6 @@ export class AzethKit {
   private async _guardianCosignAvailable(smartAccountAddress: `0x${string}`): Promise<boolean> {
     if (this._guardianAutoSign && this._guardianKey) return true;
     return this._isSelfGuardianAccount(smartAccountAddress);
-  }
-
-  /** Resolve the L2 chain id for cross-chain operations.
-   *  Defaults to the kit's current chain; requires an explicit chainId when the
-   *  kit itself is connected to the L1 verification chain. */
-  private _resolveCrossChainChainId(chainId?: bigint): bigint {
-    if (chainId !== undefined) return chainId;
-    if (this.chainName === this._l1ChainName) {
-      throw new AzethError(
-        'chainId is required when the kit is connected to the L1 chain',
-        'INVALID_INPUT',
-        { chain: this.chainName },
-      );
-    }
-    return BigInt(SUPPORTED_CHAINS[this.chainName].id);
-  }
-
-  /** Lazily create the L1 public client used for TrustL2Reader reads + proof simulation */
-  private _getL1PublicClient(): PublicClient<Transport, Chain> {
-    if (!this._l1PublicClient) {
-      this._l1PublicClient = createPublicClient({
-        chain: VIEM_CHAINS[this._l1ChainName],
-        transport: http(this._l1RpcUrl),
-      }) as PublicClient<Transport, Chain>;
-    }
-    return this._l1PublicClient;
-  }
-
-  /** Lazily create the L1 wallet client (owner EOA on the L1 chain) for proof broadcast.
-   *  Plain-EOA transactions only — must hold L1 ETH for gas. */
-  private _getL1WalletClient(): WalletClient<Transport, Chain, Account> {
-    this._requireNotDestroyed();
-    if (!this._l1WalletClient) {
-      const account = privateKeyToAccount(bytesToHex(this._privateKeyBytes) as `0x${string}`);
-      this._l1WalletClient = createWalletClient({
-        account,
-        chain: VIEM_CHAINS[this._l1ChainName],
-        transport: http(this._l1RpcUrl),
-      }) as WalletClient<Transport, Chain, Account>;
-    }
-    return this._l1WalletClient;
-  }
-
-  /** Lazily create (and cache per chain id) the L2 archive client used for proof building
-   *  at the anchor block.
-   *
-   *  RPC resolution per requested chain:
-   *  - kit's own chain → configured `_l2ArchiveRpcUrl` (explicit > rpcUrl > chain default);
-   *  - another supported chain, kit connected to the L1 with an EXPLICIT l2ArchiveRpcUrl →
-   *    that URL (the L1 kit has no L2 of its own, so the knob can only mean the target L2);
-   *  - another supported chain otherwise → that chain's own public default (the kit's
-   *    archive URL serves the kit's chain and must never be reused for a different one);
-   *  - unsupported chain id → INVALID_INPUT instead of silently querying the wrong chain.
-   *
-   *  Callers must still verify the endpoint via _verifyL2ArchiveChainId before reading
-   *  proof data. */
-  private _getL2ProofClient(chainId: bigint): PublicClient<Transport, Chain> {
-    const cached = this._l2ProofClients.get(chainId);
-    if (cached) return cached;
-
-    const chainName = (Object.keys(SUPPORTED_CHAINS) as SupportedChainName[])
-      .find((name) => BigInt(SUPPORTED_CHAINS[name].id) === chainId);
-    if (!chainName) {
-      const supported = (Object.keys(SUPPORTED_CHAINS) as SupportedChainName[])
-        .map((name) => `${name} (${SUPPORTED_CHAINS[name].id})`)
-        .join(', ');
-      throw new AzethError(
-        `No RPC mapping for L2 chain id ${chainId} — supported chains: ${supported}`,
-        'INVALID_INPUT',
-        { field: 'chainId', chainId },
-      );
-    }
-
-    let rpcUrl: string;
-    if (chainName === this.chainName) {
-      rpcUrl = this._l2ArchiveRpcUrl;
-    } else if (this._l2ArchiveRpcUrlExplicit && this.chainName === this._l1ChainName) {
-      rpcUrl = this._l2ArchiveRpcUrl;
-    } else {
-      rpcUrl = SUPPORTED_CHAINS[chainName].rpcDefault;
-    }
-
-    const client = createPublicClient({
-      chain: VIEM_CHAINS[chainName],
-      transport: http(rpcUrl),
-    }) as PublicClient<Transport, Chain>;
-    this._l2ProofClients.set(chainId, client);
-    return client;
-  }
-
-  /** Fail-closed guard: verify the L2 archive RPC actually serves the requested chain id
-   *  (eth_chainId) before any proof data is read from it. Without this, a mispointed
-   *  archive endpoint surfaces as a confusing ANCHOR_MISMATCH/NETWORK_ERROR deep inside
-   *  proof building instead of a clear configuration error. */
-  private async _verifyL2ArchiveChainId(
-    client: PublicClient<Transport, Chain>,
-    expectedChainId: bigint,
-  ): Promise<void> {
-    let actual: number;
-    try {
-      actual = await client.getChainId();
-    } catch (err) {
-      throw new AzethError(
-        `L2 archive RPC for chain ${expectedChainId} is unreachable (eth_chainId failed): ` +
-          `${err instanceof Error ? err.message : String(err)}`,
-        'NETWORK_ERROR',
-        { cause: 'rpc', chainId: expectedChainId },
-      );
-    }
-    if (BigInt(actual) !== expectedChainId) {
-      throw new AzethError(
-        `L2 archive RPC serves chain ${actual} but chainId ${expectedChainId} was requested — ` +
-          `configure l2ArchiveRpcUrl with an archive endpoint for chain ${expectedChainId}`,
-        'INVALID_INPUT',
-        { field: 'l2ArchiveRpcUrl', expectedChainId, actualChainId: BigInt(actual) },
-      );
-    }
-  }
-
-  /** Resolve the TrustL2Reader address on the L1 verification chain.
-   *  Resolution: config.contractAddresses.trustL2Reader → AZETH_CONTRACTS[l1Chain].trustL2Reader.
-   *  Never `this.addresses` (the kit's own chain record — '' on L2s). */
-  private _getTrustL2ReaderAddress(): `0x${string}` {
-    if (this._trustL2ReaderOverride && (this._trustL2ReaderOverride as string) !== '') {
-      return this._trustL2ReaderOverride;
-    }
-    const fromChain = AZETH_CONTRACTS[this._l1ChainName]?.trustL2Reader;
-    if (fromChain && (fromChain as string) !== '') {
-      return fromChain;
-    }
-    throw new AzethError(
-      'trustL2Reader address not configured',
-      'NETWORK_ERROR',
-      { field: 'trustL2Reader', chain: this._l1ChainName },
-    );
   }
 
   /** Get or create the XMTPClient instance (without initialization) */

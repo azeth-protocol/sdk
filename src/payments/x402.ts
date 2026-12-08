@@ -6,11 +6,14 @@ import {
   type Account,
   getAddress,
   toHex,
-  encodeAbiParameters,
+  concat,
+  stringToHex,
+  keccak256,
 } from 'viem';
-import { AzethError, formatTokenAmount, type X402PaymentRequirement, TOKENS } from '@azeth/common';
+import { AzethError, formatTokenAmount, PRE_SETTLED_EXTENSION_KEY, type X402PaymentRequirement, TOKENS } from '@azeth/common';
 import { withRetry } from '../utils/retry.js';
 import { secureFetch, type SecureFetchGuard } from './secure-fetch.js';
+import type { SlotPayment, SlotPaymentRequest } from './slots.js';
 import {
   createSIWxPayload,
   encodeSIWxHeader,
@@ -62,10 +65,18 @@ export function verifySettlementReceipt(
 
 /** Known USDC contract addresses per chain ID, used to validate x402 payment assets.
  *  EIP-712 domain name differs between chains: mainnet uses "USD Coin", Sepolia uses "USDC". */
-const KNOWN_USDC: Record<number, { address: string; name: string; version: string }> = {
-  8453: { address: TOKENS.base.USDC.toLowerCase(), name: 'USD Coin', version: '2' },
-  84532: { address: TOKENS.baseSepolia.USDC.toLowerCase(), name: 'USDC', version: '2' },
-};
+const KNOWN_USDC: Record<number, { address: string; name: string; version: string }> = Object.fromEntries(
+  ([
+    [8453, TOKENS.base?.USDC, 'USD Coin'],
+    [84532, TOKENS.baseSepolia?.USDC, 'USDC'],
+    [1, TOKENS.ethereum?.USDC, 'USD Coin'],
+    [11155111, TOKENS.ethereumSepolia?.USDC, 'USDC'],
+    // Arc testnet: the ERC-20 view of native USDC (FiatToken v2.2 style, "USDC" / "2")
+    [5042002, TOKENS.arcTestnet?.USDC, 'USDC'],
+  ] as const)
+    .filter(([, address]) => typeof address === 'string')
+    .map(([id, address, name]) => [id, { address: (address as string).toLowerCase(), name, version: '2' }]),
+);
 
 /** Default maximum payment amount: 10 USDC (6 decimals) */
 const DEFAULT_MAX_AMOUNT = 10_000_000n;
@@ -76,25 +87,32 @@ const DEFAULT_MAX_AMOUNT = 10_000_000n;
  *  If settlement fails due to expiry, the client gets free service. 300s matches the x402
  *  spec default and is safe because each authorization is amount-locked and nonce-unique.
  *
- *  MEDIUM-3 (Audit): Trade-off — a 300s window means a captured (but unsettled) authorization
+ *  MEDIUM-3 (internal review): Trade-off — a 300s window means a captured (but unsettled) authorization
  *  remains valid for up to 5 minutes. This is acceptable because: (1) each authorization is
  *  nonce-unique so it can only be settled once, (2) the amount is exact (no over-authorization),
  *  and (3) reducing the window increases settlement failures during congestion, which gives
  *  the client free service (worse outcome for the server). */
 const MAX_VALID_BEFORE_SECONDS = 300;
 
-/** Parameters for executing a payment via a smart account (UserOp path).
- *  The callback receives the pre-encoded USDC calldata and returns the tx hash. */
+/** The slot payer interface fetch402 needs (implemented by PaymentSlotManager). */
+export interface SlotPayer {
+  /** Prepare (or, for a retry of the same purchase, re-send) a signed slot payment. */
+  prepare(req: SlotPaymentRequest): Promise<SlotPayment>;
+  /** The seller accepted the payment: complete the purchase. */
+  settled(token: `0x${string}`, purchaseKey: `0x${string}`, txHash?: `0x${string}`): Promise<void>;
+}
+
+/** Parameters for executing a payment via a smart account (UserOp path):
+ *  `PaymentAgreementModule.pay(token, payee, amount)`. No authorisation is signed; the payment's time
+ *  bound is the UserOperation's signed validity window. */
 export interface SmartAccountTransferParams {
   usdcAddress: `0x${string}`;
   payTo: `0x${string}`;
   amount: bigint;
-  /** Full ABI-encoded transferWithAuthorization calldata (bytes variant, 0xcf092995) */
-  calldata: `0x${string}`;
 }
 
-/** Callback that submits a UserOp to execute transferWithAuthorization from the smart account.
- *  Returns the transaction hash of the settled UserOp. */
+/** Callback that submits a UserOp paying `amount` of the token to `payTo` from the smart account
+ *  (via `PaymentAgreementModule.pay`). Returns the transaction hash of the settled UserOp. */
 export type SmartAccountTransferCallback = (params: SmartAccountTransferParams) => Promise<`0x${string}`>;
 
 export interface Fetch402Options {
@@ -102,7 +120,6 @@ export interface Fetch402Options {
   headers?: Record<string, string>;
   body?: string;
   maxAmount?: bigint;
-  autoReputation?: boolean;
   /** Smart account address for SIWx identity (address field in SIWE message).
    *  When set, the client will attempt SIWx authentication before paying.
    *  The EOA signs the SIWE message, but the smart account address is used
@@ -126,6 +143,14 @@ export interface Fetch402Options {
    *  default (F11). Pass a custom guard to override. The low-level fetch402()/smartFetch402()
    *  functions do NOT default it — they apply only what is passed here. (F9) */
   secureGuard?: SecureFetchGuard;
+  /** Reserved-slot payer of the smart account (AzethKit wires a PaymentSlotManager). Used to pay any standard
+   *  x402 "exact" seller whose asset is an EIP-3009 dollar token when the seller has no
+   *  `azeth-pre-settled` marker: the payment is a standard TransferWithAuthorization from the smart account,
+   *  signed for a slot reserved (and counted) beforehand. */
+  slotPayer?: SlotPayer;
+  /** Reserve NEW slot batches bound to the seller (default true). `false` reserves unbound batches whose
+   *  slots can pay any seller (opt-in; a stolen owner key could then spend reserved slots to itself). */
+  bindSlotsToPayee?: boolean;
   /** Opt OUT of the AzethKit client methods' default SSRF guard. Only for intentional
    *  private/local discovery you fully trust — disables HTTPS enforcement, private-IP
    *  blocking, and the DNS-rebinding connection pin. Ignored by the low-level functions. (F11) */
@@ -149,8 +174,15 @@ export interface Fetch402Result {
    *  - 'agreement': Access granted via an active on-chain payment agreement
    *    (server-discriminated via the X-Access-Grant response header; providers that
    *    do not emit the header report 'session' — exact pre-F4 behavior)
+   *  - 'smart-account-slot': Payment from the smart account through a reserved payment slot (a standard
+   *    EIP-3009 authorisation settled by the seller's facilitator; any x402 "exact" seller)
    *  - 'none': No payment was required (non-402 response) */
-  paymentMethod: 'x402' | 'smart-account' | 'session' | 'agreement' | 'none';
+  paymentMethod: 'x402' | 'smart-account' | 'smart-account-slot' | 'session' | 'agreement' | 'none';
+  /** Slot details when `paymentMethod` is 'smart-account-slot'. */
+  slot?: { batchId: bigint; index: bigint; reused: boolean; reservationTxHash?: `0x${string}`; note?: string };
+  /** True when the payment settled on-chain (see `txHash`) but the seller still answered 402:
+   *  paid, nothing delivered. Never set otherwise. */
+  sellerRejectedPayment?: boolean;
 }
 
 /** Fetch a URL, automatically paying x402 requirements
@@ -285,7 +317,7 @@ export async function fetch402(
 
   if (siwxExt?.info && siwxExt?.supportedChains?.length && options?.smartAccount) {
     const siwxResult = await attemptSIWx(
-      walletClient, options.smartAccount, url, method, options, siwxExt, fetchTimeout,
+      walletClient, options.smartAccount, publicClient.chain?.id, url, method, options, siwxExt, fetchTimeout,
     );
     if (siwxResult) {
       return siwxResult;
@@ -293,34 +325,44 @@ export async function fetch402(
     // SIWx didn't grant access — fall through to payment.
   }
 
-  // ── Smart account payment path ────────────────────────────────────
-  // When smartAccountTransfer callback is provided, the payment goes through the
-  // smart account via UserOp with transferWithAuthorization. This enforces guardian
-  // guardrails (spending limits, token whitelist) on-chain.
-  //
-  // SECURITY: When a smart account is configured, we MUST NOT fall back to the
-  // EOA ERC-3009 path. Doing so would bypass guardian guardrails entirely.
-  // If the smart account payment fails, the error must propagate.
-  if (options?.smartAccountTransfer && options?.smartAccount) {
-    const saResult = await attemptSmartAccountPayment(
-      publicClient, walletClient, account, url, method, options, requirement, v2Accept, fetchTimeout,
-    );
-    if (saResult) {
-      // N5: the payer recorded on-chain is the smartAccount — exactly the identity SIWx
-      // presents — and providers record pre-settled payers into their SIWx storage, so a
-      // later call's SIWx attempt is granted instead of re-settling. (On the EOA path
-      // below, the facilitator records the EOA while SIWx presents the smartAccount, so
-      // repeat EOA calls pay again — by design.)
-      return saResult;
+  // ── Smart account payment paths ───────────────────────────────────
+  // When a smart account is configured, the payment comes from it, never from the owner's key:
+  //  1. Azeth-toolkit seller (402 carries the `azeth-pre-settled` marker) → UserOp
+  //     PaymentAgreementModule.pay(token, payee, amount), then the pre-settled proof headers.
+  //  2. Any other x402 "exact" seller with an EIP-3009 dollar token → a reserved payment slot: a standard
+  //     TransferWithAuthorization from the smart account that the seller's facilitator settles.
+  //  3. Anything else → a clear error.
+  // SECURITY: there is NO fallback to the EOA ERC-3009 path when a smart account is configured — that
+  // would bypass the guardian guardrails entirely.
+  if (options?.smartAccount) {
+    const marker = !!((requirement as unknown as Record<string, unknown>).extensions as Record<string, unknown> | undefined)?.[PRE_SETTLED_EXTENSION_KEY];
+    if (marker && options.smartAccountTransfer) {
+      const saResult = await attemptSmartAccountPayment(
+        publicClient, walletClient, account, url, method, options, requirement, v2Accept, fetchTimeout,
+      );
+      if (saResult) {
+        // N5: the payer recorded on-chain is the smartAccount — exactly the identity SIWx presents.
+        return saResult;
+      }
+      throw new AzethError(
+        'Smart account payment failed: the x402 server response is missing required fields for smart account settlement. '
+        + 'Refusing to fall back to EOA payment (would bypass guardian guardrails).',
+        'PAYMENT_FAILED',
+        { smartAccount: options.smartAccount, url },
+      );
     }
-    // attemptSmartAccountPayment returned null without throwing — this means a
-    // non-critical validation issue (e.g., missing EIP-712 domain params in the
-    // 402 response). Throw rather than silently falling back to EOA.
+    if (options.slotPayer) {
+      return attemptSlotPayment(publicClient, url, method, options, requirement, v2Accept, fetchTimeout);
+    }
     throw new AzethError(
-      'Smart account payment failed: the x402 server response is missing required fields for smart account settlement. '
-      + 'Refusing to fall back to EOA payment (would bypass guardian guardrails).',
+      (marker
+        ? 'This seller accepts smart-account payments, but no bundler is configured for this smart account'
+        : 'This seller does not accept payments from a smart account through the Azeth provider toolkit (its 402 '
+          + `response has no "${PRE_SETTLED_EXTENSION_KEY}" extension), and reserved-slot payments are not available`)
+      + ' (set AZETH_BUNDLER_URL or PIMLICO_API_KEY). No payment was made; the owner key is never used to pay when a '
+      + 'smart account is configured.',
       'PAYMENT_FAILED',
-      { smartAccount: options.smartAccount, url },
+      { url, smartAccount: options.smartAccount, operation: 'smart_account_x402', path: 'none' },
     );
   }
 
@@ -461,6 +503,26 @@ export async function fetch402(
     );
   }
 
+  return submitPaymentProof(publicClient, url, method, options, requirement, v2Accept, authorization, signature, amount, payTo, fetchTimeout, 'x402');
+}
+
+/** Send the x402 v2 payment proof (`PAYMENT-SIGNATURE`) and verify the settlement the seller reports.
+ *  Shared by the EOA path and the reserved-slot path (both send a standard EIP-3009 authorisation). */
+async function submitPaymentProof(
+  publicClient: PublicClient<Transport, Chain>,
+  url: string,
+  method: string,
+  options: Fetch402Options | undefined,
+  requirement: X402PaymentRequirement,
+  v2Accept: Record<string, unknown> | undefined,
+  authorization: Record<string, string>,
+  signature: `0x${string}`,
+  amount: bigint,
+  payTo: string,
+  fetchTimeout: number,
+  paymentMethod: 'x402' | 'smart-account-slot',
+): Promise<Fetch402Result> {
+  let response: Response;
   // Build v2 payment proof following the official @x402/core client pattern.
   // - accepted: echoes back the EXACT server requirement object (deepEqual match required)
   // - resource: echoed from the 402 response (optional but included for completeness)
@@ -610,7 +672,129 @@ export async function fetch402(
     amount,
     txHash,
     responseTimeMs,
-    paymentMethod: 'x402',
+    paymentMethod,
+  };
+}
+
+/** Map a facilitator's refusal reason for a slot payment to a plain explanation (DECISION.md §3.10). */
+function explainSlotRejection(reason: string | undefined): string | undefined {
+  if (!reason) return undefined;
+  if (/invalid_exact_evm_.*signature/i.test(reason)) {
+    return "the seller's payment service does not accept contract wallets (or the slot was voided); nothing was paid";
+  }
+  if (/nonce_already_used/i.test(reason)) return 'this payment slot was already used; nothing more was paid';
+  if (/valid_before|expired/i.test(reason)) return 'the authorisation expired before settlement; nothing was paid';
+  if (/simulation_failed/i.test(reason)) return 'the settlement simulation failed (amount above the slot maximum, insufficient balance or a voided batch); nothing was paid';
+  return undefined;
+}
+
+/** Pay a standard x402 "exact" seller from the smart account with a reserved payment slot.
+ *
+ *  The slot payer reserves a batch when needed (a UserOperation, counted against the 24-hour limit at
+ *  reservation), allocates a slot, and signs a standard EIP-3009 TransferWithAuthorization from the smart
+ *  account with the slot's nonce and the 257-byte slot signature. The seller's (unmodified) facilitator verifies
+ *  it through the account's ERC-1271 and settles it. A retry of the same purchase re-sends the same payload.
+ *
+ *  @throws AzethError PAYMENT_FAILED / BUDGET_EXCEEDED / NETWORK_ERROR with `details.path = 'slot'`
+ */
+async function attemptSlotPayment(
+  publicClient: PublicClient<Transport, Chain>,
+  url: string,
+  method: string,
+  options: Fetch402Options,
+  requirement: X402PaymentRequirement,
+  v2Accept: Record<string, unknown> | undefined,
+  fetchTimeout: number,
+): Promise<Fetch402Result> {
+  const slotPayer = options.slotPayer!;
+  const fail = (message: string, details: Record<string, unknown> = {}): AzethError =>
+    new AzethError(message, 'PAYMENT_FAILED', { url, smartAccount: options.smartAccount, operation: 'smart_account_x402', path: 'slot', ...details });
+
+  if ((requirement.scheme ?? 'exact') !== 'exact') {
+    throw fail(`Unsupported x402 scheme "${requirement.scheme}": smart accounts pay only "exact" sellers. No payment was made.`);
+  }
+  const amountStr = (requirement as unknown as Record<string, string>).amount ?? requirement.maxAmountRequired;
+  let amount: bigint;
+  try { amount = BigInt(amountStr); } catch { throw fail('Invalid payment amount in the payment requirement'); }
+  if (amount <= 0n) throw fail('Payment amount must be positive');
+
+  const chainId = publicClient.chain?.id;
+  const known = chainId !== undefined ? KNOWN_USDC[chainId] : undefined;
+  if (!known || typeof requirement.asset !== 'string' || requirement.asset.toLowerCase() !== known.address) {
+    throw fail(
+      'The seller asks for an asset that reserved payment slots do not support on this chain (only the chain\'s USDC, '
+      + 'an EIP-3009 dollar token). No payment was made.',
+      { asset: requirement.asset, chainId },
+    );
+  }
+  const network = requirement.network ?? '';
+  if (network.startsWith('eip155:') && network !== `eip155:${chainId}`) {
+    throw fail(`The seller asks for payment on ${network}, but this client is on eip155:${chainId}. No payment was made.`);
+  }
+  const extra = requirement.extra as Record<string, string> | undefined;
+  if (!extra?.name || !extra?.version) {
+    throw fail('Server did not provide EIP-712 domain parameters (name, version) in payment requirements', { field: 'extra' });
+  }
+  const payTo = requirement.payTo;
+  if (!/^0x[0-9a-fA-F]{40}$/.test(payTo)) {
+    throw new AzethError('Invalid payment recipient address', 'INVALID_INPUT', { field: 'payTo' });
+  }
+
+  const token = getAddress(requirement.asset as `0x${string}`);
+  const accept = v2Accept ?? {
+    scheme: requirement.scheme, network, amount: amountStr, payTo, asset: requirement.asset, extra: requirement.extra,
+  };
+  const purchaseKey = keccak256(stringToHex(JSON.stringify({ method, url, body: options.body ?? '', accept })));
+
+  const payment = await slotPayer.prepare({
+    purchaseKey,
+    token,
+    payTo: getAddress(payTo as `0x${string}`),
+    amount,
+    maxAmount: options.maxAmount ?? DEFAULT_MAX_AMOUNT,
+    maxTimeoutSeconds: requirement.maxTimeoutSeconds || 300,
+    domain: { name: options.usdcDomain?.name ?? extra.name, version: options.usdcDomain?.version ?? extra.version },
+    bindToPayee: options.bindSlotsToPayee !== false,
+  });
+  const slot = {
+    batchId: payment.batchId, index: payment.index, reused: payment.reused,
+    ...(payment.reservationTxHash ? { reservationTxHash: payment.reservationTxHash } : {}),
+  };
+
+  let result: Fetch402Result;
+  try {
+    result = await submitPaymentProof(
+      publicClient, url, method, options, requirement, v2Accept,
+      payment.authorization as unknown as Record<string, string>, payment.signature, amount, payTo, fetchTimeout,
+      'smart-account-slot',
+    );
+  } catch (err: unknown) {
+    if (err instanceof AzethError) {
+      const reason = typeof err.details?.['rejectionReason'] === 'string' ? err.details['rejectionReason'] as string : undefined;
+      let explained = explainSlotRejection(reason);
+      if (slot.reused && reason && /nonce_already_used/i.test(reason)) {
+        // A retry of the same purchase re-sent the same authorisation and the token refused it as used:
+        // the EARLIER attempt settled (the seller was paid once). Nothing more was paid.
+        explained = 'an earlier attempt for this same purchase already settled it (the seller was paid once); the retry paid nothing more';
+      }
+      throw new AzethError(
+        explained ? `Payment rejected: ${explained}.` : err.message,
+        err.code,
+        {
+          ...err.details, path: 'slot', batchId: slot.batchId.toString(), index: slot.index.toString(), reused: slot.reused,
+          retry: 'Retrying the same request re-sends the same signed payment (it can settle at most once).',
+          ...(slot.reused ? { priorAttemptMayHaveSettled: true } : {}),
+        },
+      );
+    }
+    throw err;
+  }
+  await slotPayer.settled(token, purchaseKey, result.txHash);
+  return {
+    ...result,
+    slot: slot.reused
+      ? { ...slot, note: 'This was a retry: the same signed payment as an earlier attempt was re-sent. It can settle at most once.' }
+      : slot,
   };
 }
 
@@ -622,15 +806,17 @@ const ACCESS_GRANT_HEADER = 'X-Access-Grant';
 
 /** Attempt SIWx identity proof to get access without payment.
  *
- *  Creates a SIWE message signed by the EOA but with the smart account as the address,
- *  so the server can look up agreements/sessions by smart account address.
- *  The server verifies via EIP-1271 (smart account's isValidSignature recognizes EOA owner).
+ *  Creates a SIWE (EIP-4361) message naming the smart account and the current chain, signed by the
+ *  owner EOA. The account's ERC-1271 accepts exactly this: the signature is
+ *  `ownerSig (65 bytes) ‖ UTF-8 bytes of the message`, and the message must name this account and
+ *  this chain's ID. It vouches for nothing else (no raw digest, no EIP-712 authorisation).
  *
  *  @returns Fetch402Result if access was granted, null if SIWx failed (fall through to payment)
  */
 async function attemptSIWx(
   walletClient: WalletClient<Transport, Chain, Account>,
   smartAccount: `0x${string}`,
+  chainId: number | undefined,
   url: string,
   method: string,
   options: Fetch402Options | undefined,
@@ -638,8 +824,9 @@ async function attemptSIWx(
   fetchTimeout: number,
 ): Promise<Fetch402Result | null> {
   try {
-    // Select the first EVM chain from supportedChains
-    const evmChain = siwxExt.supportedChains.find(c => c.chainId.startsWith('eip155:'));
+    // Pick the entry for THIS chain: the account refuses a sign-in naming another chain ID.
+    if (chainId === undefined) return null;
+    const evmChain = siwxExt.supportedChains.find(c => c.chainId === `eip155:${chainId}`);
     if (!evmChain) return null;
 
     // Build CompleteSIWxInfo: merge server info with selected chain
@@ -650,11 +837,14 @@ async function attemptSIWx(
       signatureScheme: evmChain.signatureScheme,
     };
 
-    // Create EVMSigner adapter: EOA signs but smart account address is used in SIWE message.
-    // The server verifies via EIP-1271: smart account's isValidSignature() recognizes the EOA owner.
+    // EVMSigner adapter: the EOA signs the SIWE text (EIP-191), the smart account is the address
+    // in the message, and the signature carries the message itself (ownerSig ‖ message) so the
+    // account can check that it names the account and the chain.
     const siwxSigner: EVMSigner = {
-      signMessage: (args: { message: string }) =>
-        walletClient.signMessage({ message: args.message }),
+      signMessage: async (args: { message: string }) => {
+        const ownerSig = await walletClient.signMessage({ message: args.message });
+        return concat([ownerSig, stringToHex(args.message)]);
+      },
       account: { address: smartAccount },
     };
 
@@ -700,29 +890,29 @@ async function attemptSIWx(
   }
 }
 
-/** Attempt payment via smart account UserOp with transferWithAuthorization.
+/** Attempt payment via a smart account UserOp: `PaymentAgreementModule.pay(token, payTo, amount)`.
  *
- *  Signs ERC-3009 typed data with `from` = smartAccount (not EOA), then ABI-encodes
- *  transferWithAuthorization(bytes variant, 0xcf092995) and calls the smartAccountTransfer
- *  callback to submit it as a UserOp. The smart account's GuardianModule validates the
- *  UserOp against spending limits, and USDC verifies the EOA signature via ERC-1271.
+ *  Only for sellers using the Azeth provider toolkit (their 402 carries the pre-settled marker): the
+ *  payment settles on-chain first, then the request is retried with the transaction hash. Nothing is
+ *  signed besides the UserOperation itself; the module checks the guardian limits and transfers from
+ *  the account (the account's ERC-1271 vouches for no payment authorisation on this path).
  *
  *  SECURITY: Errors are propagated, NOT swallowed. The caller must not fall back to
  *  EOA payment when this function throws — doing so would bypass guardian guardrails.
  *
  *  @returns Fetch402Result if payment succeeded, null only for non-critical validation
- *  issues (e.g., missing EIP-712 domain params in the 402 response)
+ *  issues (e.g., unknown asset for this chain)
  *  @throws AzethError for all operational failures (bundler rejection, UserOp failure, etc.)
  */
 async function attemptSmartAccountPayment(
   publicClient: PublicClient<Transport, Chain>,
-  walletClient: WalletClient<Transport, Chain, Account>,
-  eoaAccount: `0x${string}`,
+  _walletClient: WalletClient<Transport, Chain, Account>,
+  _eoaAccount: `0x${string}`,
   url: string,
   method: string,
   options: Fetch402Options,
   requirement: X402PaymentRequirement,
-  v2Accept: Record<string, unknown> | undefined,
+  _v2Accept: Record<string, unknown> | undefined,
   fetchTimeout: number,
 ): Promise<Fetch402Result | null> {
   try {
@@ -752,6 +942,18 @@ async function attemptSmartAccountPayment(
       );
     }
 
+    // C2: this payment settles on-chain BEFORE the seller sees the proof headers, which only
+    // sellers using the Azeth provider toolkit accept. Without their marker, no money moves.
+    const extensions = (requirement as unknown as Record<string, unknown>).extensions as Record<string, unknown> | undefined;
+    if (!extensions?.[PRE_SETTLED_EXTENSION_KEY]) {
+      throw new AzethError(
+        'This seller does not accept payments from a smart account; only sellers using the Azeth provider toolkit do '
+        + `(its 402 response has no "${PRE_SETTLED_EXTENSION_KEY}" extension). No payment was made.`,
+        'PAYMENT_FAILED',
+        { url, smartAccount, operation: 'smart_account_x402' },
+      );
+    }
+
     // Validate payTo
     const payTo = requirement.payTo;
     if (!/^0x[0-9a-fA-F]{40}$/.test(payTo)) return null;
@@ -763,83 +965,12 @@ async function attemptSmartAccountPayment(
     const assetAddress = (requirement.asset as string).toLowerCase();
     if (assetAddress !== knownToken.address) return null;
 
-    // Validate EIP-712 domain params
-    const extra = requirement.extra as Record<string, string> | undefined;
-    if (!extra?.name || !extra?.version) return null;
-
-    // Build ERC-3009 authorization with from = smartAccount
-    const nonce = toHex(crypto.getRandomValues(new Uint8Array(32)));
-    const now = Math.floor(Date.now() / 1000);
-    const maxValidBefore = now + MAX_VALID_BEFORE_SECONDS;
-    const requestedValidBefore = now + (requirement.maxTimeoutSeconds || 300);
-    const validAfter = BigInt(now - 600);
-    const validBefore = BigInt(Math.min(requestedValidBefore, maxValidBefore));
-
-    const domainOverride = options.usdcDomain;
-    const domain = {
-      name: domainOverride?.name ?? extra.name,
-      version: domainOverride?.version ?? extra.version,
-      chainId,
-      verifyingContract: getAddress(requirement.asset as `0x${string}`),
-    };
-
-    const types = {
-      TransferWithAuthorization: [
-        { name: 'from', type: 'address' },
-        { name: 'to', type: 'address' },
-        { name: 'value', type: 'uint256' },
-        { name: 'validAfter', type: 'uint256' },
-        { name: 'validBefore', type: 'uint256' },
-        { name: 'nonce', type: 'bytes32' },
-      ],
-    } as const;
-
-    // EOA signs ERC-3009 typed data with from = smartAccount
-    const signature = await walletClient.signTypedData({
-      domain,
-      types,
-      primaryType: 'TransferWithAuthorization',
-      message: {
-        from: getAddress(smartAccount),
-        to: getAddress(payTo as `0x${string}`),
-        value: amount,
-        validAfter,
-        validBefore,
-        nonce: nonce as `0x${string}`,
-      },
-    });
-
-    // ABI-encode transferWithAuthorization(address,address,uint256,uint256,uint256,bytes32,bytes)
-    // Selector 0xcf092995 — the `bytes` signature variant that supports ERC-1271
-    const encodedArgs = encodeAbiParameters(
-      [
-        { type: 'address' },  // from
-        { type: 'address' },  // to
-        { type: 'uint256' },  // value
-        { type: 'uint256' },  // validAfter
-        { type: 'uint256' },  // validBefore
-        { type: 'bytes32' },  // nonce
-        { type: 'bytes' },    // signature
-      ],
-      [
-        getAddress(smartAccount),
-        getAddress(payTo as `0x${string}`),
-        amount,
-        validAfter,
-        validBefore,
-        nonce as `0x${string}`,
-        signature,
-      ],
-    );
-    const calldata = `0xcf092995${encodedArgs.slice(2)}` as `0x${string}`;
-
-    // Submit via UserOp — the SmartAccountClient builds and signs the UserOp,
-    // the bundler submits it, and the GuardianModule enforces spending limits.
+    // Submit via UserOp: pay(token, payTo, amount). The SDK pre-flights the signed operation
+    // (limits, fee budget) before sending; the GuardianModule enforces the limits on-chain.
     const txHash = await smartAccountTransfer({
       usdcAddress: getAddress(requirement.asset as `0x${string}`),
       payTo: getAddress(payTo as `0x${string}`),
       amount,
-      calldata,
     });
 
     // Retry request with pre-settled proof headers
@@ -867,6 +998,8 @@ async function attemptSmartAccountPayment(
       txHash,
       responseTimeMs,
       paymentMethod: 'smart-account',
+      // Paid on-chain, but the seller did not accept the proof: say so instead of looking like success.
+      ...(response.status === 402 ? { sellerRejectedPayment: true } : {}),
     };
   } catch (err: unknown) {
     // SECURITY: All errors must propagate — falling back to EOA would bypass

@@ -1,6 +1,6 @@
 /**
  * SSRF guard for untrusted outbound HTTP (x402 payment targets and registry-discovered
- * endpoints, both of which are attacker-publishable). This is the single, audited guard
+ * endpoints, both of which are attacker-publishable). This is the single, reviewed guard
  * implementation — used both by the SDK's own client methods (default-on) and by the MCP
  * server, so there is exactly ONE place this logic lives.
  *

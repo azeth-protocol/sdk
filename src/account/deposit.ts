@@ -25,6 +25,8 @@ export interface DepositResult {
   from: `0x${string}`;
   to: `0x${string}`;
   amount: bigint;
+  /** ERC-20 address, or the sentinel 'ETH' for the chain's NATIVE currency (not ETH on every chain:
+   *  USDC on Arc testnet). Display code should print the chain's native symbol (`getNativeSymbol`). */
   token: `0x${string}` | 'ETH';
 }
 

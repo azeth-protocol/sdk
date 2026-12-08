@@ -154,7 +154,7 @@ export class XMTPClient implements MessagingClient {
       }
       dbEncryptionKey = Buffer.from(hex, 'hex');
     } else {
-      // MEDIUM-7 (Audit): Auto-generating a random encryption key. The XMTP local database
+      // MEDIUM-7 (internal review): Auto-generating a random encryption key. The XMTP local database
       // will be encrypted with this ephemeral key. On process restart, the key is lost and
       // the database becomes unreadable — all XMTP conversation history and group state will
       // be inaccessible. For persistent messaging, always provide config.dbEncryptionKey.
@@ -549,7 +549,7 @@ export class XMTPClient implements MessagingClient {
 
     const content = message.content;
 
-    // Audit #10: Drop oversized messages to prevent memory exhaustion
+    // Internal review #10: Drop oversized messages to prevent memory exhaustion
     const MAX_MESSAGE_SIZE = 65_536; // 64KB
     if (content.length > MAX_MESSAGE_SIZE) {
       return;
@@ -631,7 +631,7 @@ export class XMTPClient implements MessagingClient {
     } catch {
       // fetchInboxStates can fail on network errors — fall through to sentinel
     }
-    // L-13 fix (Audit #8): Return a clearly invalid sentinel rather than the zero address,
+    // L-13 fix (internal review #8): Return a clearly invalid sentinel rather than the zero address,
     // which could be confused with a real address and cause accidental fund transfers.
     return '0xdeaddeaddeaddeaddeaddeaddeaddeaddeaddead' as `0x${string}`;
   }

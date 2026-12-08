@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { AzethError } from '@azeth/common';
 import type { XMTPClient } from '../messaging/xmtp.js';
+import { combineCosignedSignature } from '../utils/operation.js';
 
 // ── Types ──────────────────────────────────────────────
 
@@ -64,7 +65,7 @@ export type GuardianApprovalResult =
 
 // ── Pending Approvals Store (in-memory, per-process) ──
 
-/** Audit #13 M-11 fix: Cap pending approvals to prevent unbounded memory growth */
+/** Internal review #13 M-11 fix: Cap pending approvals to prevent unbounded memory growth */
 const MAX_PENDING_APPROVALS = 1000;
 
 const pendingApprovals = new Map<string, PendingApproval>();
@@ -107,7 +108,9 @@ export function clearExpiredApprovals(): void {
  * @param xmtpClient - Initialized XMTPClient instance
  * @param guardianAddress - Ethereum address of the guardian
  * @param userOpHash - The UserOperation hash that needs co-signing
- * @param ownerSignature - The owner's EIP-191 signature of the userOpHash
+ * @param ownerSignature - The owner's part of the co-signed form: EIP-191 signature of
+ *   `cosignedOwnerDigest(userOpHash)` (NOT of the userOpHash — an owner-only signature with a guardian
+ *   signature appended is refused by the GuardianModule). The guardian signs EIP-191 of the userOpHash.
  * @param chainId - The chain ID for the operation
  * @param account - The smart account address
  * @param operation - Human-readable operation details
@@ -115,6 +118,7 @@ export function clearExpiredApprovals(): void {
  * @param limits - Current guardrail limits for context
  * @param options - Polling options (timeoutMs, pollIntervalMs)
  * @returns The approval result with combined signature, rejection reason, or timeout
+ * @throws AzethError INVALID_INPUT when ownerSignature is not 65 bytes; NETWORK_ERROR when XMTP send fails
  */
 export async function requestGuardianApproval(
   xmtpClient: XMTPClient,
@@ -128,12 +132,15 @@ export async function requestGuardianApproval(
   limits: GuardianApprovalRequest['limits'],
   options?: { timeoutMs?: number; pollIntervalMs?: number },
 ): Promise<GuardianApprovalResult> {
+  if (!/^0x[0-9a-fA-F]{130}$/.test(ownerSignature)) {
+    throw new AzethError('ownerSignature must be the 65-byte owner part of the co-signed form', 'INVALID_INPUT');
+  }
   const timeoutMs = options?.timeoutMs ?? 30_000;
   const pollIntervalMs = options?.pollIntervalMs ?? 2_000;
   const requestId = crypto.randomUUID();
   const expiresAt = Date.now() + 5 * 60 * 1000; // 5 min expiry
 
-  // Audit #13 M-11 fix: Auto-cleanup expired entries and enforce size cap
+  // Internal review #13 M-11 fix: Auto-cleanup expired entries and enforce size cap
   clearExpiredApprovals();
   if (pendingApprovals.size >= MAX_PENDING_APPROVALS) {
     // Evict oldest entries (Map iterates in insertion order)
@@ -200,8 +207,8 @@ export async function requestGuardianApproval(
       if (result.decision === 'approved' && result.signature) {
         pending.status = 'approved';
         pending.guardianSignature = result.signature;
-        // Combine: owner signature (65 bytes) + guardian signature (65 bytes)
-        const combinedSignature = (ownerSignature + result.signature.slice(2)) as `0x${string}`;
+        // Combine: owner part (65 bytes, co-signed digest) + guardian part (65 bytes, userOpHash)
+        const combinedSignature = combineCosignedSignature(ownerSignature, result.signature);
         return { status: 'approved', signature: result.signature, combinedSignature };
       } else {
         pending.status = 'rejected';
@@ -270,7 +277,7 @@ export function tryParseGuardianResponse(content: string): GuardianApprovalRespo
       version: '1.0',
       requestId: parsed.requestId,
       decision: parsed.decision,
-      // Audit #13 H-6 fix: Validate signature format (0x + 130 hex chars = 65 bytes)
+      // Internal review #13 H-6 fix: Validate signature format (0x + 130 hex chars = 65 bytes)
       signature: (typeof parsed.signature === 'string'
         && /^0x[0-9a-fA-F]{130}$/.test(parsed.signature))
         ? parsed.signature as `0x${string}` : undefined,

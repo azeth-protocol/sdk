@@ -1,3 +1,5 @@
+import type { SlotEvent } from '../payments/slots.js';
+
 /** Typed event emitter for AzethKit lifecycle events.
  *
  *  Provides hooks for extensibility — auto-feedback, budget checks,
@@ -76,6 +78,8 @@ export interface AzethEventMap {
   beforeDeposit: DepositEventData;
   afterDeposit: DepositResultData;
   depositError: ErrorEventData;
+  /** Reserved payment slots: a batch reserved, a slot signed (or re-sent), a payment settled, slots released. */
+  paymentSlot: SlotEvent;
 }
 
 export type AzethEventName = keyof AzethEventMap;

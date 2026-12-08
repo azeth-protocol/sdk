@@ -157,7 +157,7 @@ export async function getAgreement(
   };
 }
 
-/** Audit #13 M-14 fix: Cap the number of agreements scanned to prevent RPC flooding */
+/** Internal review #13 M-14 fix: Cap the number of agreements scanned to prevent RPC flooding */
 const MAX_AGREEMENT_SCAN = 100;
 
 /** Find an active agreement from a given account to a specific payee.

@@ -301,6 +301,7 @@ describe('payments/x402', () => {
       asset: '0x036CbD53842c5426634e7929541eC2318f3dCF7e' as `0x${string}`,
       extra: { name: 'USDC', version: '2' },
       extensions: {
+        'azeth-pre-settled': { version: 1 }, // C2: an Azeth provider accepts pre-settled smart-account proof
         'sign-in-with-x': {
           info: {
             domain: 'api.example.com',
@@ -375,15 +376,20 @@ describe('payments/x402', () => {
         return Promise.resolve(createMockResponse(200, { data: 'paid content' }));
       });
 
+      // Updated 2026-12-05: with a smart account configured the payment never falls back to the owner's
+      // ERC-3009 key; this seller carries the pre-settled marker, so it is paid through the module path.
+      const smartAccountTransfer = vi.fn().mockResolvedValue(('0x' + 'ab'.repeat(32)) as `0x${string}`);
       const result = await fetch402(publicClient, walletClient, TEST_ACCOUNT, testUrl, {
         smartAccount: TEST_SMART_ACCOUNT,
+        smartAccountTransfer,
       });
 
       expect(result.paymentMade).toBe(true);
-      expect(result.paymentMethod).toBe('x402');
-      // 3 calls: initial 402, SIWx retry (402), ERC-3009 payment (200)
+      expect(result.paymentMethod).toBe('smart-account');
+      // 3 calls: initial 402, SIWx retry (402), paid retry (200)
       expect(globalThis.fetch).toHaveBeenCalledTimes(3);
-      expect(walletClient.signTypedData).toHaveBeenCalledOnce();
+      expect(smartAccountTransfer).toHaveBeenCalledOnce();
+      expect(walletClient.signTypedData).not.toHaveBeenCalled();
     });
 
     it('should skip SIWx when no smartAccount provided', async () => {
@@ -427,16 +433,16 @@ describe('payments/x402', () => {
         return Promise.resolve(createMockResponse(200, { data: 'paid content' }));
       });
 
-      const result = await fetch402(publicClient, walletClient, TEST_ACCOUNT, testUrl, {
+      // Updated 2026-12-05: SIWx is still skipped, but with a smart account configured and no smart-account
+      // payment path for this seller (no marker, no slot payer) the SDK refuses instead of paying from the EOA.
+      await expect(fetch402(publicClient, walletClient, TEST_ACCOUNT, testUrl, {
         smartAccount: TEST_SMART_ACCOUNT,
-      });
+      })).rejects.toMatchObject({ code: 'PAYMENT_FAILED' });
 
-      // Should skip SIWx and go straight to payment
-      expect(result.paymentMade).toBe(true);
-      expect(result.paymentMethod).toBe('x402');
-      expect(globalThis.fetch).toHaveBeenCalledTimes(2);
-      // signMessage should NOT have been called (no SIWx attempt)
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      // signMessage should NOT have been called (no SIWx attempt), and nothing was signed for payment
       expect(walletClient.signMessage).not.toHaveBeenCalled();
+      expect(walletClient.signTypedData).not.toHaveBeenCalled();
     });
 
     it('should include SIGN-IN-WITH-X header in SIWx retry', async () => {
@@ -462,6 +468,76 @@ describe('payments/x402', () => {
       const headers = secondCall[1].headers;
       const siwxHeader = headers.get('SIGN-IN-WITH-X');
       expect(siwxHeader).toBe('base64-encoded-siwx-header');
+    });
+
+    // Sign-in format of the new account generation (DESIGN.md §4 / §9 item 1): the account's ERC-1271 accepts
+    // only `ownerSig (65 bytes) ‖ UTF-8 bytes of an EIP-4361 message` naming the account and THIS chain.
+    it('signs in with ownerSig ‖ message bytes (the account checks the message itself)', async () => {
+      const ownerSig = ('0x' + '11'.repeat(65)) as `0x${string}`;
+      walletClient.signMessage.mockResolvedValue(ownerSig);
+      const siweText = 'api.example.com wants you to sign in with your Ethereum account:\n'
+        + TEST_SMART_ACCOUNT + '\n\nURI: x\nChain ID: 84532\n';
+      let producedSignature: string | undefined;
+      mockCreateSIWxPayload.mockImplementationOnce(async (_info: unknown, signer: { signMessage: (a: { message: string }) => Promise<string> }) => {
+        producedSignature = await signer.signMessage({ message: siweText });
+        return { signature: producedSignature };
+      });
+      globalThis.fetch = vi.fn()
+        .mockResolvedValueOnce(createMockResponse(402, null, { 'X-Payment-Required': JSON.stringify(siwxPaymentRequirement) }))
+        .mockResolvedValueOnce(createMockResponse(200, { data: 'session content' }));
+
+      await fetch402(publicClient, walletClient, TEST_ACCOUNT, testUrl, { smartAccount: TEST_SMART_ACCOUNT });
+
+      expect(walletClient.signMessage).toHaveBeenCalledWith({ message: siweText });
+      const messageHex = Buffer.from(siweText, 'utf8').toString('hex');
+      expect(producedSignature).toBe(ownerSig + messageHex);
+    });
+
+    it('signs in with the supportedChains entry of the CURRENT chain, not the first EVM entry', async () => {
+      const multiChain = {
+        ...siwxPaymentRequirement,
+        extensions: {
+          ...siwxPaymentRequirement.extensions,
+          'sign-in-with-x': {
+            ...siwxPaymentRequirement.extensions['sign-in-with-x'],
+            supportedChains: [
+              { chainId: 'eip155:8453', type: 'eip191' },
+              { chainId: 'eip155:84532', type: 'eip191' },
+            ],
+          },
+        },
+      };
+      globalThis.fetch = vi.fn()
+        .mockResolvedValueOnce(createMockResponse(402, null, { 'X-Payment-Required': JSON.stringify(multiChain) }))
+        .mockResolvedValueOnce(createMockResponse(200, { data: 'session content' }));
+
+      await fetch402(publicClient, walletClient, TEST_ACCOUNT, testUrl, { smartAccount: TEST_SMART_ACCOUNT });
+
+      expect(mockCreateSIWxPayload).toHaveBeenCalledOnce();
+      expect(mockCreateSIWxPayload.mock.calls[0][0].chainId).toBe('eip155:84532');
+    });
+
+    it('skips sign-in when the seller does not list the current chain (the account would refuse it)', async () => {
+      const otherChainOnly = {
+        ...siwxPaymentRequirement,
+        extensions: {
+          ...siwxPaymentRequirement.extensions,
+          'sign-in-with-x': {
+            ...siwxPaymentRequirement.extensions['sign-in-with-x'],
+            supportedChains: [{ chainId: 'eip155:8453', type: 'eip191' }],
+          },
+        },
+      };
+      globalThis.fetch = vi.fn()
+        .mockResolvedValueOnce(createMockResponse(402, null, { 'X-Payment-Required': JSON.stringify(otherChainOnly) }))
+        .mockResolvedValueOnce(createMockResponse(200, { data: 'paid content' }));
+
+      await fetch402(publicClient, walletClient, TEST_ACCOUNT, testUrl, {
+        smartAccount: TEST_SMART_ACCOUNT,
+        smartAccountTransfer: vi.fn().mockResolvedValue(('0x' + 'ab'.repeat(32)) as `0x${string}`),
+      });
+
+      expect(mockCreateSIWxPayload).not.toHaveBeenCalled();
     });
 
     describe('X-Access-Grant discrimination (F4) + repeat-call flow (N5)', () => {
@@ -575,11 +651,15 @@ describe('payments/x402', () => {
         // prior payment is denied and the client settles again. That is the pre-fix
         // behavior by design — N5 closes operationally on provider redeploy.
         setupSiwxRejectedThenPaid();
+        // Updated 2026-12-05: the repeat payment comes from the smart account (never the owner's key).
+        const smartAccountTransfer = vi.fn().mockResolvedValue(('0x' + 'ab'.repeat(32)) as `0x${string}`);
         const result = await fetch402(publicClient, walletClient, TEST_ACCOUNT, testUrl, {
           smartAccount: TEST_SMART_ACCOUNT,
+          smartAccountTransfer,
         });
         expect(result.paymentMade).toBe(true);
-        expect(result.paymentMethod).toBe('x402');
+        expect(result.paymentMethod).toBe('smart-account');
+        expect(smartAccountTransfer).toHaveBeenCalledOnce();
       });
     });
   });
@@ -596,6 +676,8 @@ describe('payments/x402', () => {
       maxTimeoutSeconds: 300,
       asset: '0x036CbD53842c5426634e7929541eC2318f3dCF7e' as `0x${string}`,
       extra: { name: 'USD Coin', version: '2' },
+      // C2: the seller is an Azeth provider that accepts the pre-settled X-Payment-Tx proof
+      extensions: { 'azeth-pre-settled': { version: 1 } },
     };
 
     function setup402ForSmartAccount() {
@@ -638,7 +720,9 @@ describe('payments/x402', () => {
       expect(params.usdcAddress.toLowerCase()).toBe('0x036cbd53842c5426634e7929541ec2318f3dcf7e');
       expect(params.payTo.toLowerCase()).toBe('0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
       expect(params.amount).toBe(1000000n);
-      expect(params.calldata).toMatch(/^0xcf092995/); // bytes variant selector
+      // Updated 2026-12-05: pay() is now pay(token, payee, amount) (contracts P5-1/P5-7) — the callback
+      // receives no transferWithAuthorization calldata any more.
+      expect(params).not.toHaveProperty('calldata');
 
       // The retry request should have X-Payment-Tx header
       const secondCall = (globalThis.fetch as any).mock.calls[1];
@@ -649,45 +733,43 @@ describe('payments/x402', () => {
       expect(headers.get('X-Payment-From')).toBe(TEST_SMART_ACCOUNT);
     });
 
-    it('should sign typed data with from=smartAccount (not EOA)', async () => {
+    // Replaced 2026-12-05: the old test asserted that the owner signs a TransferWithAuthorization with
+    // from=smartAccount on this path. The new contracts never execute it (pay() transfers directly) and the
+    // account's ERC-1271 refuses such digests; DESIGN.md §9 item 3 asks the SDK to stop producing this
+    // owner-signed value-bearing artefact. The replacement pins that nothing besides the UserOp is signed.
+    it('signs no transfer authorisation on the module-payment path (pay(token, payee, amount))', async () => {
       setup402ForSmartAccount();
       const mockSmartAccountTransfer = vi.fn().mockResolvedValue(
         '0xabcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890' as `0x${string}`,
       );
-      walletClient.signTypedData.mockResolvedValue('0xpaymentsig' as `0x${string}`);
 
       await fetch402(publicClient, walletClient, TEST_ACCOUNT, testUrl, {
         smartAccount: TEST_SMART_ACCOUNT,
         smartAccountTransfer: mockSmartAccountTransfer,
       });
 
-      // Verify ERC-3009 typed data has from=smartAccount
-      const signCall = walletClient.signTypedData.mock.calls[0][0] as any;
-      expect(signCall.message.from.toLowerCase()).toBe(TEST_SMART_ACCOUNT.toLowerCase());
+      expect(walletClient.signTypedData).not.toHaveBeenCalled();
+      const params = mockSmartAccountTransfer.mock.calls[0][0];
+      expect(Object.keys(params).sort()).toEqual(['amount', 'payTo', 'usdcAddress']);
+      expect(params.usdcAddress.toLowerCase()).toBe('0x036cbd53842c5426634e7929541ec2318f3dcf7e');
+      expect(params.payTo.toLowerCase()).toBe('0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+      expect(params.amount).toBe(1000000n);
     });
 
-    it('should fall back to ERC-3009 when no smartAccountTransfer callback', async () => {
-      const calls: number[] = [];
-      globalThis.fetch = vi.fn().mockImplementation(() => {
-        calls.push(1);
-        if (calls.length === 1) {
-          return Promise.resolve(
-            createMockResponse(402, null, {
-              'X-Payment-Required': JSON.stringify(paymentRequirement),
-            }),
-          );
-        }
-        return Promise.resolve(createMockResponse(200, { data: 'paid content' }));
-      });
-      walletClient.signTypedData.mockResolvedValue('0xpaymentsig' as `0x${string}`);
+    // Replaced 2026-12-05: the old test asserted a fallback to the owner's ERC-3009 key when a smart account
+    // was configured but no smart-account callback was given. The founder's rule for this generation: never a
+    // fallback to the owner's plain key when an account is configured.
+    it('refuses (no EOA fallback) when a smart account is configured but no smart-account path is available', async () => {
+      globalThis.fetch = vi.fn().mockResolvedValue(createMockResponse(402, null, {
+        'X-Payment-Required': JSON.stringify(paymentRequirement),
+      }));
 
-      const result = await fetch402(publicClient, walletClient, TEST_ACCOUNT, testUrl, {
+      await expect(fetch402(publicClient, walletClient, TEST_ACCOUNT, testUrl, {
         smartAccount: TEST_SMART_ACCOUNT,
-        // No smartAccountTransfer callback
-      });
-
-      expect(result.paymentMade).toBe(true);
-      expect(result.paymentMethod).toBe('x402'); // Standard ERC-3009 path
+        // No smartAccountTransfer callback, no slot payer
+      })).rejects.toMatchObject({ code: 'PAYMENT_FAILED', details: { path: 'none' } });
+      expect(walletClient.signTypedData).not.toHaveBeenCalled();
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
     });
 
     it('should throw (not fall back to EOA) when smartAccountTransfer fails', async () => {

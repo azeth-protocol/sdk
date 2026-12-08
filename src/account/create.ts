@@ -10,7 +10,7 @@ import {
   toHex,
 } from 'viem';
 import { AzethFactoryAbi } from '@azeth/common/abis';
-import { AzethError, TOKENS, type Guardrails, type AzethContractAddresses } from '@azeth/common';
+import { AzethError, chainIdToName, getDefaultTokenWhitelist as defaultWhitelistFor, type Guardrails, type AzethContractAddresses } from '@azeth/common';
 import { requireAddress } from '../utils/addresses.js';
 import { withRetry } from '../utils/retry.js';
 import { wrapContractError } from '../utils/errors.js';
@@ -19,22 +19,22 @@ import { buildAgentURI, type RegisterParams } from '../registry/register.js';
 const ETH_ADDRESS = '0x0000000000000000000000000000000000000000' as `0x${string}`;
 
 /** Derive default token whitelist from chain ID.
- *  Includes native ETH (address(0)), USDC, and WETH so that payment agreements
- *  and other executor-module operations work without manual whitelisting. */
-function getDefaultTokenWhitelist(chainId?: number): `0x${string}`[] {
-  if (chainId === 84532) return [ETH_ADDRESS, TOKENS.baseSepolia.USDC, TOKENS.baseSepolia.WETH];
-  if (chainId === 8453) return [ETH_ADDRESS, TOKENS.base.USDC, TOKENS.base.WETH];
-  if (chainId === 11155111) return [ETH_ADDRESS, TOKENS.ethereumSepolia.USDC, TOKENS.ethereumSepolia.WETH];
-  if (chainId === 1) return [ETH_ADDRESS, TOKENS.ethereum.USDC, TOKENS.ethereum.WETH];
-  return [ETH_ADDRESS]; // fallback: at least whitelist native ETH
+ *  Includes the native token (address(0)), USDC, and WETH (not on Arc testnet) so that payment
+ *  agreements and other executor-module operations work without manual whitelisting. */
+export function getDefaultTokenWhitelist(chainId?: number): `0x${string}`[] {
+  const chainName = chainId === undefined ? undefined : chainIdToName(chainId);
+  if (chainName) return defaultWhitelistFor(chainName);
+  return [ETH_ADDRESS]; // fallback: at least whitelist the native token
 }
 
 export interface CreateAccountParams {
   owner: `0x${string}`;
   salt?: `0x${string}`;
   guardrails: Guardrails;
-  protocols?: `0x${string}`[];
-  tokens?: `0x${string}`[];
+  /** Initial spender (protocol) whitelist; part of the address. Default [] */
+  protocols?: readonly `0x${string}`[];
+  /** Initial token whitelist; part of the address. Default: the chain's default token whitelist */
+  tokens?: readonly `0x${string}`[];
   /** Registry metadata for ERC-8004 trust registry registration.
    *  Pass undefined to skip registration (tokenId will be 0). */
   registry?: RegisterParams;
@@ -51,26 +51,50 @@ export interface CreateAccountResult {
   creationPath?: 'gasless-relay' | 'direct';
 }
 
-/** Deploy a new Azeth smart account via the AzethFactory v11 (one-call setup).
+/** The values the account address commits to (the factory's `getAddress` inputs).
  *
- *  Single atomic transaction: deploys ERC-1967 proxy, installs all 4 modules,
- *  registers on ERC-8004 trust registry (optional), and permanently revokes factory access.
- */
-export async function createAccount(
+ *  The address is derived from owner, salt AND the initial configuration: the guardrails struct
+ *  (limits, guardian tiers, guardian, emergency address) and the initial spender (protocol) and
+ *  token whitelists, in the order given. The same owner and salt with different limits, guardian
+ *  or emergency address give a different address. It matches on another chain only if every one of
+ *  these values is identical; token addresses differ between chains, so an account created with the
+ *  default token list has a different address on each chain. Never send funds to an address on a chain
+ *  where the account has not been created; ask for the address on that chain. The agent URI is not
+ *  part of the address. */
+export interface AccountAddressParams {
+  owner: `0x${string}`;
+  salt: `0x${string}`;
+  guardrails: Guardrails;
+  /** Initial spender (protocol) whitelist, in order */
+  protocols: readonly `0x${string}`[];
+  /** Initial token whitelist, in order */
+  tokens: readonly `0x${string}`[];
+}
+
+/** Creation parameters with every value that determines the address filled in. */
+export interface ResolvedCreateAccountParams extends AccountAddressParams {
+  registry?: RegisterParams;
+  /** The agent URI built from `registry` ('' = no registry registration) */
+  agentURI: string;
+}
+
+/** Fill in the defaults of a creation request once, so the gasless relay path and the direct path
+ *  sign, submit and predict the same values (and therefore the same address).
+ *
+ *  - salt: the number of accounts the owner already has on this chain, when omitted
+ *    (one EOA can create up to MAX_ACCOUNTS_PER_OWNER = 100 accounts)
+ *  - protocols: [] when omitted
+ *  - tokens: the chain's default token whitelist when omitted (native token, USDC, WETH where listed) */
+export async function resolveCreateAccountParams(
   publicClient: PublicClient<Transport, Chain>,
-  walletClient: WalletClient<Transport, Chain, Account>,
   addresses: AzethContractAddresses,
   params: CreateAccountParams,
-): Promise<CreateAccountResult> {
-  const factoryAddress = requireAddress(addresses, 'factory');
-
-  // Auto-increment salt based on existing account count when no explicit salt is provided.
-  // This allows one EOA to create up to MAX_ACCOUNTS_PER_OWNER (100) smart accounts.
-  // Salt 0 = first account (backwards-compatible), 1 = second, etc.
+): Promise<ResolvedCreateAccountParams> {
   let salt: `0x${string}`;
   if (params.salt) {
     salt = params.salt;
   } else {
+    const factoryAddress = requireAddress(addresses, 'factory');
     const existing = await withRetry(() => publicClient.readContract({
       address: factoryAddress,
       abi: AzethFactoryAbi,
@@ -79,7 +103,31 @@ export async function createAccount(
     })) as readonly `0x${string}`[];
     salt = pad(toHex(existing.length), { size: 32 });
   }
-  const agentURI = params.registry ? buildAgentURI(params.registry) : '';
+  return {
+    owner: params.owner,
+    salt,
+    guardrails: params.guardrails,
+    protocols: params.protocols ?? [],
+    tokens: params.tokens ?? getDefaultTokenWhitelist(publicClient.chain?.id),
+    registry: params.registry,
+    agentURI: params.registry ? buildAgentURI(params.registry) : '',
+  };
+}
+
+/** Deploy a new Azeth smart account via the AzethFactory (one-call setup).
+ *
+ *  Single atomic transaction: deploys ERC-1967 proxy, installs all 4 modules,
+ *  registers on ERC-8004 trust registry (optional), and permanently revokes factory access.
+ *  The address commits to owner, salt, guardrails and the initial whitelists (see AccountAddressParams).
+ */
+export async function createAccount(
+  publicClient: PublicClient<Transport, Chain>,
+  walletClient: WalletClient<Transport, Chain, Account>,
+  addresses: AzethContractAddresses,
+  params: CreateAccountParams,
+): Promise<CreateAccountResult> {
+  const factoryAddress = requireAddress(addresses, 'factory');
+  const resolved = await resolveCreateAccountParams(publicClient, addresses, params);
 
   let txHash: `0x${string}`;
   try {
@@ -88,12 +136,12 @@ export async function createAccount(
       abi: AzethFactoryAbi,
       functionName: 'createAccount',
       args: [
-        params.owner,
-        salt,
-        params.guardrails,
-        params.protocols ?? [],
-        params.tokens ?? getDefaultTokenWhitelist(publicClient.chain?.id),
-        agentURI,
+        resolved.owner,
+        resolved.salt,
+        resolved.guardrails,
+        resolved.protocols,
+        resolved.tokens,
+        resolved.agentURI,
       ],
     });
   } catch (err: unknown) {
@@ -131,24 +179,24 @@ export async function createAccount(
   }
 
   if (account === '0x0000000000000000000000000000000000000000') {
-    // Fallback: compute deterministically
-    account = await withRetry(() => publicClient.readContract({
-      address: factoryAddress,
-      abi: AzethFactoryAbi,
-      functionName: 'getAddress',
-      args: [params.owner, salt],
-    })) as `0x${string}`;
+    // Fallback: the factory's prediction for exactly the values submitted
+    account = await getAccountAddress(publicClient, addresses, resolved);
   }
 
   return { account, tokenId, txHash, creationPath: 'direct' };
 }
 
-/** Compute the deterministic address for an account without deploying */
+/** Compute the address an account will have, without deploying it (the factory's `getAddress`).
+ *
+ *  The address commits to owner, salt, the guardrails struct and the initial protocol and token
+ *  whitelists: change any of them and the address changes. It matches on another chain only if every
+ *  one of these values is identical (same factory); never send funds to it on a chain where the
+ *  account has not been created.
+ *  @throws AzethError NETWORK_ERROR when the factory read fails */
 export async function getAccountAddress(
   publicClient: PublicClient<Transport, Chain>,
   addresses: AzethContractAddresses,
-  owner: `0x${string}`,
-  salt: `0x${string}`,
+  params: AccountAddressParams,
 ): Promise<`0x${string}`> {
   const factoryAddress = requireAddress(addresses, 'factory');
 
@@ -157,7 +205,7 @@ export async function getAccountAddress(
       address: factoryAddress,
       abi: AzethFactoryAbi,
       functionName: 'getAddress',
-      args: [owner, salt],
+      args: [params.owner, params.salt, params.guardrails, params.protocols, params.tokens],
     })) as `0x${string}`;
   } catch (err: unknown) {
     throw wrapContractError(err, 'NETWORK_ERROR');

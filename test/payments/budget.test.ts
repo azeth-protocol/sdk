@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   BudgetManager,
   DEFAULT_BUDGET_TIERS,
-  reputationToScore,
+  standingFromReport,
   type BudgetConfig,
 } from '../../src/payments/budget.js';
 
@@ -230,31 +230,43 @@ describe('BudgetManager', () => {
   });
 });
 
-describe('reputationToScore', () => {
-  it('should return score for 0 decimals', () => {
-    expect(reputationToScore(85n, 0)).toBe(85);
+// Removed 2026-12-05: the reputationToScore tests. It mapped an ERC-8004 global summary to 0-100 and clamped
+// negative values to 0; there is no global score under rule rep-v2.1, and a negative score must not land in a
+// middle tier. Replaced by the explicit own-view mapping below.
+
+describe('BudgetManager.resolveTier — own-view mapping (rule rep-v2.1)', () => {
+  const budget = new BudgetManager();
+
+  it('no own view (undefined, null, NaN) → the unknown-seller default', () => {
+    for (const s of [undefined, null, { ownViewScore: null }, { ownViewScore: undefined }, Number.NaN]) {
+      expect(budget.resolveTier(s as never)).toEqual({ label: 'unknown', maxPerTransaction: 100_000n, rule: 'no-own-view' });
+    }
   });
 
-  it('should handle decimal precision', () => {
-    // 8500 with 2 decimals = 85.00
-    expect(reputationToScore(8500n, 2)).toBe(85);
+  it('a negative own-view score → the most restrictive tier', () => {
+    const b = new BudgetManager({ tiers: [
+      { minReputation: 50, maxPerTransaction: 1_000_000n, label: 'good' },
+      { minReputation: 0, maxPerTransaction: 20_000n, label: 'low' },
+    ], unknownReputationLimit: 50_000n });
+    expect(b.resolveTier(-0.5)).toEqual({ label: 'low', maxPerTransaction: 20_000n, rule: 'negative-score' });
+    expect(b.checkBudget(30_000n, -40).allowed).toBe(false);   // would pass the unknown-seller limit
   });
 
-  it('should clamp to 0', () => {
-    expect(reputationToScore(-10n, 0)).toBe(0);
+  it('complaints flagged for new agents → the most restrictive tier, even with a high score', () => {
+    const b = new BudgetManager({ unknownReputationLimit: 10_000n });
+    expect(b.resolveTier({ ownViewScore: 95, avoidForNewAgents: true })).toEqual({ label: 'unknown', maxPerTransaction: 10_000n, rule: 'complaints' });
+    expect(b.checkBudget(4_000_000n, { ownViewScore: 95, avoidForNewAgents: true }).allowed).toBe(false);
   });
 
-  it('should clamp to 100', () => {
-    expect(reputationToScore(150n, 0)).toBe(100);
+  it('a score in [0, 100] maps to the tiers as before; above 100 is clamped', () => {
+    expect(budget.resolveTier(95)).toMatchObject({ label: 'diamond', rule: 'tier' });
+    expect(budget.resolveTier({ ownViewScore: 75 })).toMatchObject({ label: 'gold', rule: 'tier' });
+    expect(budget.resolveTier(0)).toMatchObject({ label: 'bronze', rule: 'tier' });
+    expect(budget.resolveTier(250)).toMatchObject({ label: 'diamond' });
   });
 
-  it('should round decimals', () => {
-    // 8550 with 2 decimals = 85.50 → rounds to 86
-    expect(reputationToScore(8550n, 2)).toBe(86);
-  });
-
-  it('should handle high decimal precision', () => {
-    // 90 * 10^18 with 18 decimals = 90
-    expect(reputationToScore(90_000_000_000_000_000_000n, 18)).toBe(90);
+  it('standingFromReport reads the served report', () => {
+    expect(standingFromReport({ ownView: { score: -12 }, complaints: { avoidForNewAgents: false } })).toEqual({ ownViewScore: -12, avoidForNewAgents: false });
+    expect(standingFromReport({ ownView: null, complaints: { avoidForNewAgents: true } })).toEqual({ ownViewScore: null, avoidForNewAgents: true });
   });
 });

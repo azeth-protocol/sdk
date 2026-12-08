@@ -1,9 +1,7 @@
 /** Smart service discovery + payment routing with fallback.
  *
  *  Combines discoverServices → fetch402 into one operation with automatic
- *  fallback to alternative services on failure. This is a pure routing layer —
- *  reputation feedback is handled by AzethKit, which has access to the
- *  SmartAccountClient required for on-chain opinion submission.
+ *  fallback to alternative services on failure. This is a pure routing layer; it never writes ratings.
  */
 
 import type { PublicClient, WalletClient, Chain, Transport, Account } from 'viem';
@@ -23,13 +21,11 @@ import { resolveIntent, parseCatalogBody, type ResolvedCatalogEntry, type Catalo
 
 /** Options for smartFetch402 */
 export interface SmartFetch402Options extends Fetch402Options {
-  /** Minimum reputation score to consider (0-100). Default: 0 */
+  /** Minimum score in the caller's OWN view (rule rep-v2.1, [−100, 100]). Only a buyer with payment history has
+   *  an own view; without one the server returns no result for a floor. Default: no floor. */
   minReputation?: number;
   /** Maximum services to try before giving up. Default: 3 */
   maxRetries?: number;
-  /** Whether to submit reputation feedback after the call. Default: true.
-   *  Only effective when called via AzethKit (which owns the SmartAccountClient). */
-  autoFeedback?: boolean;
   /** Entity type filter (e.g., 'service'). Default: undefined (any) */
   entityType?: EntityType;
   /** Preferred service tokenId — tried first if available in results */
@@ -57,24 +53,6 @@ export interface SmartFetch402Result extends Fetch402Result {
    *  was bought (the entry, the bound params, the concrete URL). (F6) */
   resolved?: ResolvedCatalogEntry;
 }
-
-/** Compute reputation feedback value from response time.
- *
- *  Maps response latency to a 0-100 quality score:
- *  - < 200ms → 90 (excellent)
- *  - < 500ms → 70 (good)
- *  - < 2000ms → 50 (acceptable)
- *  - >= 2000ms → 30 (slow)
- */
-export function computeFeedbackValue(responseTimeMs: number): number {
-  if (responseTimeMs < 200) return 90;
-  if (responseTimeMs < 500) return 70;
-  if (responseTimeMs < 2000) return 50;
-  return 30;
-}
-
-/** Penalty value for services that failed outright */
-export const FAILURE_PENALTY_VALUE = -20;
 
 /** Split a string into normalized alphanumeric words. */
 function words(s: string | undefined): string[] {
@@ -144,6 +122,8 @@ export async function smartFetch402(
     capability,
     sortByReputation: true,
     minReputation: options?.minReputation,
+    // The ranking is the caller's own view: pass its smart account as the reader (rule rep-v2.1)
+    ...(options?.smartAccount ? { buyer: options.smartAccount } : {}),
     entityType: options?.entityType,
     // R4-3: the usable-endpoint filter below runs AFTER this fetch, and registries carry
     // many entries with blank/placeholder/tunnel endpoints — a small fetch window can cut

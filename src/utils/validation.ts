@@ -1,7 +1,7 @@
 import { AzethError } from '@azeth/common';
 
 /** Validate that a string is a valid Ethereum address (0x + 40 hex chars).
- *  L-12 fix (Audit #8): Also rejects the zero address to prevent accidental fund burns. */
+ *  L-12 fix (internal review #8): Also rejects the zero address to prevent accidental fund burns. */
 export function validateAddress(address: string, fieldName: string): void {
   if (!/^0x[a-fA-F0-9]{40}$/.test(address)) {
     throw new AzethError(

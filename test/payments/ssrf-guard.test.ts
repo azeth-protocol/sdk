@@ -19,7 +19,7 @@ import {
 
 const mockedLookup = vi.mocked(dns.lookup);
 
-describe('ssrf-guard (F9/F11 — single audited SSRF guard)', () => {
+describe('ssrf-guard (F9/F11 — single reviewed SSRF guard)', () => {
   describe('createPinnedLookup', () => {
     it('returns ONLY the pinned IP(s), ignoring the (attacker-controlled) hostname', () => {
       const lookup = createPinnedLookup(['203.0.113.7']);

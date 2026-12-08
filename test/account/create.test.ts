@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { createAccount, getAccountAddress } from '../../src/account/create.js';
+import { createAccount, getAccountAddress, resolveCreateAccountParams, getDefaultTokenWhitelist } from '../../src/account/create.js';
 import {
   createMockPublicClient,
   createMockWalletClient,
@@ -25,7 +25,6 @@ vi.mock('@azeth/common', async (importOriginal) => {
         reputationModule: '0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' as `0x${string}`,
         priceOracle: '0xBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB' as `0x${string}`,
         accountImplementation: '0xCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC' as `0x${string}`,
-        trustL2Reader: '' as `0x${string}`,
       },
       base: {
         factory: '' as `0x${string}`,
@@ -35,7 +34,6 @@ vi.mock('@azeth/common', async (importOriginal) => {
         reputationModule: '' as `0x${string}`,
         priceOracle: '' as `0x${string}`,
         accountImplementation: '' as `0x${string}`,
-        trustL2Reader: '' as `0x${string}`,
       },
     },
   };
@@ -233,18 +231,32 @@ describe('account/create', () => {
     });
   });
 
+  // Deliberately updated: the factory's getAddress now takes (owner, salt, guardrails, protocols, tokens)
+  // — the address commits to the initial configuration (A3-1). The old tests asserted args [owner, salt].
   describe('getAccountAddress', () => {
-    it('should compute deterministic address without deploying', async () => {
+    const rails = {
+      maxTxAmountUSD: 1000000n,
+      dailySpendLimitUSD: 5000000n,
+      guardianMaxTxAmountUSD: 10000000n,
+      guardianDailySpendLimitUSD: 50000000n,
+      guardian: TEST_RECIPIENT,
+      emergencyWithdrawTo: TEST_OWNER,
+    };
+    const tokens = ['0x0000000000000000000000000000000000000000'] as `0x${string}`[];
+
+    it('should compute the address from owner, salt, guardrails and both whitelists without deploying', async () => {
       publicClient.readContract.mockResolvedValue(TEST_ACCOUNT);
 
-      const address = await getAccountAddress(publicClient, TEST_ADDRESSES, TEST_OWNER, TEST_SALT);
+      const address = await getAccountAddress(publicClient, TEST_ADDRESSES, {
+        owner: TEST_OWNER, salt: TEST_SALT, guardrails: rails, protocols: [], tokens,
+      });
 
       expect(address).toBe(TEST_ACCOUNT);
       expect(walletClient.writeContract).not.toHaveBeenCalled();
       expect(publicClient.readContract).toHaveBeenCalledWith(
         expect.objectContaining({
           functionName: 'getAddress',
-          args: [TEST_OWNER, TEST_SALT],
+          args: [TEST_OWNER, TEST_SALT, rails, [], tokens],
         }),
       );
     });
@@ -252,13 +264,56 @@ describe('account/create', () => {
     it('should use the correct factory address', async () => {
       publicClient.readContract.mockResolvedValue(TEST_ACCOUNT);
 
-      await getAccountAddress(publicClient, TEST_ADDRESSES, TEST_OWNER, TEST_SALT);
+      await getAccountAddress(publicClient, TEST_ADDRESSES, {
+        owner: TEST_OWNER, salt: TEST_SALT, guardrails: rails, protocols: [], tokens,
+      });
 
       expect(publicClient.readContract).toHaveBeenCalledWith(
         expect.objectContaining({
           address: '0x6666666666666666666666666666666666666666',
         }),
       );
+    });
+
+    it('the fallback after creation asks the factory for exactly the submitted values', async () => {
+      mockReadContract(publicClient, { getAccountsByOwner: [TEST_ACCOUNT, TEST_ACCOUNT] });
+      publicClient.waitForTransactionReceipt.mockResolvedValue({ status: 'success', logs: [] });
+
+      await createAccount(publicClient, walletClient, TEST_ADDRESSES, { owner: TEST_OWNER, guardrails: rails, tokens });
+
+      const written = (walletClient.writeContract.mock.calls[0]![0] as { args: unknown[] }).args;
+      const predicted = (publicClient.readContract.mock.calls as [{ functionName: string; args: unknown[] }][])
+        .map((c) => c[0]).find((a) => a.functionName === 'getAddress')!.args;
+      expect(predicted).toEqual(written.slice(0, 5)); // owner, salt, guardrails, protocols, tokens
+      expect(predicted[1]).toBe(('0x' + '00'.repeat(31) + '02')); // salt = number of existing accounts
+    });
+  });
+
+  describe('resolveCreateAccountParams', () => {
+    const rails = {
+      maxTxAmountUSD: 1n, dailySpendLimitUSD: 2n, guardianMaxTxAmountUSD: 3n, guardianDailySpendLimitUSD: 4n,
+      guardian: TEST_RECIPIENT, emergencyWithdrawTo: TEST_OWNER,
+    };
+
+    it('fills salt, protocols, the chain default token whitelist and the agent URI once', async () => {
+      mockReadContract(publicClient, { getAccountsByOwner: [TEST_ACCOUNT] });
+      const resolved = await resolveCreateAccountParams(publicClient, TEST_ADDRESSES, { owner: TEST_OWNER, guardrails: rails });
+      expect(resolved.salt).toBe('0x' + '00'.repeat(31) + '01');
+      expect(resolved.protocols).toEqual([]);
+      expect(resolved.tokens).toEqual(getDefaultTokenWhitelist(publicClient.chain?.id));
+      expect(resolved.tokens.length).toBeGreaterThan(0);
+      expect(resolved.agentURI).toBe('');
+    });
+
+    it('keeps explicit values unchanged and does not read the factory when the salt is given', async () => {
+      const salt = ('0x' + 'ff'.repeat(32)) as `0x${string}`;
+      const resolved = await resolveCreateAccountParams(publicClient, TEST_ADDRESSES, {
+        owner: TEST_OWNER, salt, guardrails: rails, protocols: [TEST_RECIPIENT], tokens: [],
+      });
+      expect(resolved).toMatchObject({ salt, protocols: [TEST_RECIPIENT], tokens: [] });
+      expect(publicClient.readContract).not.toHaveBeenCalled();
+      // Resolving a resolved request again is the identity (the direct fallback re-resolves)
+      expect(await resolveCreateAccountParams(publicClient, TEST_ADDRESSES, resolved)).toEqual(resolved);
     });
   });
 });

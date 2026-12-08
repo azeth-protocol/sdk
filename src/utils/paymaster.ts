@@ -1,6 +1,7 @@
 import { http } from 'viem';
 import { entryPoint07Address } from 'viem/account-abstraction';
 import { createPimlicoClient } from 'permissionless/clients/pimlico';
+import { redactUrlsInText } from './bundler.js';
 import type { GetPaymasterDataParameters, GetPaymasterDataReturnType, GetPaymasterStubDataParameters, GetPaymasterStubDataReturnType } from 'viem/account-abstraction';
 
 /** Client-side sponsorship policy configuration.
@@ -130,7 +131,8 @@ export function createPaymasterMiddleware(
       try {
         return await pimlicoClient.getPaymasterData(params);
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
+        // The client's error text quotes the request URL, which carries the API key: log host only.
+        const message = redactUrlsInText(err instanceof Error ? err.message : String(err));
         console.warn(`[azeth] Paymaster getPaymasterData failed: ${message}. Falling back to self-paid gas.`);
         return {} as GetPaymasterDataReturnType;
       }
@@ -146,7 +148,8 @@ export function createPaymasterMiddleware(
       try {
         return await pimlicoClient.getPaymasterStubData(params);
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
+        // The client's error text quotes the request URL, which carries the API key: log host only.
+        const message = redactUrlsInText(err instanceof Error ? err.message : String(err));
         console.warn(`[azeth] Paymaster getPaymasterStubData failed: ${message}. Falling back to self-paid gas.`);
         return {} as GetPaymasterStubDataReturnType;
       }

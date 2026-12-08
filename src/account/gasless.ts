@@ -19,7 +19,7 @@ import {
 import { requireAddress } from '../utils/addresses.js';
 import { withRetry } from '../utils/retry.js';
 import { secureFetch } from '../payments/secure-fetch.js';
-import type { CreateAccountParams, CreateAccountResult } from './create.js';
+import type { CreateAccountResult, ResolvedCreateAccountParams } from './create.js';
 
 /** Result from the relay endpoint */
 interface RelayResponse {
@@ -33,20 +33,22 @@ interface RelayResponse {
 
 /** Hash an address array the same way the contract does: keccak256(abi.encodePacked(addresses)).
  *  Solidity's abi.encodePacked on address[] pads each element to 32 bytes (not 20). */
-function hashAddressArray(addresses: `0x${string}`[]): `0x${string}` {
+function hashAddressArray(addresses: readonly `0x${string}`[]): `0x${string}` {
   if (addresses.length === 0) return keccak256(new Uint8Array(0));
   return keccak256(concatHex(addresses.map((a) => pad(a, { size: 32 }))));
 }
 
-/** Sign CreateAccount params with EIP-712 for gasless relay submission */
+/** Sign CreateAccount params with EIP-712 for gasless relay submission.
+ *  The signed message covers every value the account address commits to (owner, salt, guardrails,
+ *  protocol and token whitelists) plus the agent URI hash and the owner's factory nonce, so the
+ *  relay can neither change the configuration nor the resulting address. */
 export async function signCreateAccount(
   walletClient: WalletClient<Transport, Chain, Account>,
   publicClient: PublicClient<Transport, Chain>,
   addresses: AzethContractAddresses,
-  params: CreateAccountParams,
-  agentURI: string,
-  salt: `0x${string}`,
+  params: ResolvedCreateAccountParams,
 ): Promise<{ signature: `0x${string}`; nonce: bigint }> {
+  const { salt, agentURI } = params;
   const factoryAddress = requireAddress(addresses, 'factory');
   const chainId = publicClient.chain?.id;
   if (!chainId) throw new AzethError('Chain ID not available', 'NETWORK_ERROR');
@@ -60,8 +62,8 @@ export async function signCreateAccount(
   })) as bigint;
 
   // Pre-hash dynamic fields (must match contract's keccak256(abi.encodePacked(...)))
-  const protocolsHash = hashAddressArray(params.protocols ?? []);
-  const tokensHash = hashAddressArray(params.tokens ?? []);
+  const protocolsHash = hashAddressArray(params.protocols);
+  const tokensHash = hashAddressArray(params.tokens);
   const agentURIHash = keccak256(toBytes(agentURI));
 
   const signature = await walletClient.signTypedData({
@@ -97,12 +99,11 @@ export async function signCreateAccount(
  *  Returns null for 429 (rate-limited) or 503 (relay unavailable). */
 export async function submitToRelay(
   serverUrl: string,
-  params: CreateAccountParams,
-  salt: `0x${string}`,
-  agentURI: string,
+  params: ResolvedCreateAccountParams,
   signature: `0x${string}`,
   chain: string,
 ): Promise<CreateAccountResult | null> {
+  const { salt, agentURI } = params;
   const response = await secureFetch(`${serverUrl}/api/v1/relay/create-account`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -117,8 +118,8 @@ export async function submitToRelay(
         guardian: params.guardrails.guardian,
         emergencyWithdrawTo: params.guardrails.emergencyWithdrawTo,
       },
-      protocols: params.protocols ?? [],
-      tokens: params.tokens ?? [],
+      protocols: params.protocols,
+      tokens: params.tokens,
       agentURI,
       signature,
       chain,
@@ -149,22 +150,20 @@ export async function submitToRelay(
 
 /** Try gasless creation via relay, return null if relay unavailable or rate-limited.
  *  Falls back gracefully when the factory doesn't support createAccountWithSignature
- *  (nonces() call fails), relay is down, or relay returns 429/503. */
+ *  (nonces() call fails), relay is down, or relay returns 429/503.
+ *  `params` must be resolved (resolveCreateAccountParams) so the fallback direct path submits
+ *  the same values and gets the same address. */
 export async function createAccountGasless(
   publicClient: PublicClient<Transport, Chain>,
   walletClient: WalletClient<Transport, Chain, Account>,
   addresses: AzethContractAddresses,
-  params: CreateAccountParams,
+  params: ResolvedCreateAccountParams,
   serverUrl: string,
   chain: string,
-  salt: `0x${string}`,
-  agentURI: string,
 ): Promise<CreateAccountResult | null> {
   try {
-    const { signature } = await signCreateAccount(
-      walletClient, publicClient, addresses, params, agentURI, salt,
-    );
-    return await submitToRelay(serverUrl, params, salt, agentURI, signature, chain);
+    const { signature } = await signCreateAccount(walletClient, publicClient, addresses, params);
+    return await submitToRelay(serverUrl, params, signature, chain);
   } catch {
     // Factory doesn't support gasless (nonces() reverts), relay down, timeout,
     // rate limited — fall back to direct on-chain tx

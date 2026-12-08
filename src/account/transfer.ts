@@ -22,6 +22,8 @@ export interface TransferResult {
   from: `0x${string}`;
   to: `0x${string}`;
   amount: bigint;
+  /** ERC-20 address, or the sentinel 'ETH' for the chain's NATIVE currency (not ETH on every chain:
+   *  USDC on Arc testnet). Display code should print the chain's native symbol (`getNativeSymbol`). */
   token: `0x${string}` | 'ETH';
 }
 
@@ -44,7 +46,9 @@ function formatUSD(value18: bigint): string {
 /** Pre-flight guardrail check via GuardianModule.checkOperation().
  *
  *  Calls the on-chain view function to get structured validation reasons before
- *  submitting a UserOp that would fail with the opaque "AA24 signature error".
+ *  submitting a UserOp. The limits are enforced in EXECUTION (enforceUserOp): an operation
+ *  over a limit would be included, revert and still pay its gas fee, so it is refused here.
+ *  (The signed operation is simulated again right before sending — see preflightOperation.)
  *
  *  @throws AzethError('GUARDIAN_REJECTED') with human-readable details */
 async function preflightCheck(
@@ -91,7 +95,7 @@ async function preflightCheck(
       throw new AzethError(
         reason === 2
           ? `Transfer of ${formatUSD(details.usdValue)} exceeds even the guardian-tier per-transaction limit of ${formatUSD(guardrails.guardianMaxTxAmountUSD)}`
-          : `Transfer of ${formatUSD(details.usdValue)} would exceed even the guardian-tier daily limit of ${formatUSD(guardrails.guardianDailySpendLimitUSD)} (spent today: ${formatUSD(details.dailySpentUSD)})`,
+          : `Transfer of ${formatUSD(details.usdValue)} would exceed even the guardian-tier daily limit of ${formatUSD(guardrails.guardianDailySpendLimitUSD)} (spent in the last 24 hours: ${formatUSD(details.dailySpentUSD)})`,
         'GUARDIAN_REJECTED',
         {
           reason: VALIDATION_REASON_NAMES[reason] ?? 'UNKNOWN',
@@ -122,7 +126,7 @@ async function preflightCheck(
       message = `Transfer of ${formatUSD(details.usdValue)} exceeds per-transaction limit of ${formatUSD(details.maxTxAmountUSD)}`;
       break;
     case 3: // EXCEEDS_DAILY_LIMIT
-      message = `Transfer of ${formatUSD(details.usdValue)} would push daily spend to ${formatUSD(details.dailySpentUSD + details.usdValue)}, exceeding daily limit of ${formatUSD(details.dailySpendLimitUSD)}`;
+      message = `Transfer of ${formatUSD(details.usdValue)} would bring spending in the last 24 hours to ${formatUSD(details.dailySpentUSD + details.usdValue)}, above the daily limit of ${formatUSD(details.dailySpendLimitUSD)} (rolling 24-hour window)`;
       break;
     case 4: // TARGET_NOT_WHITELISTED
       message = `Target ${target} is not in the token or protocol whitelist. Add it via setTokenWhitelist() or setProtocolWhitelist()`;
@@ -143,14 +147,13 @@ async function preflightCheck(
 /** Transfer ETH or ERC-20 tokens via the smart account using ERC-4337 UserOperations.
  *
  *  The SmartAccountClient builds a UserOperation that routes through EntryPoint v0.7,
- *  which calls executeUserOp() on the AzethAccount. This is the ONLY authorized path
- *  for state-changing operations on AzethAccount v12.
+ *  which calls executeUserOp() on the AzethAccount (guardrail check, then the call).
  *
  *  When publicClient and addresses are provided, a pre-flight guardrail check is
  *  performed via GuardianModule.checkOperation() to catch spending limit / whitelist
- *  failures with descriptive errors instead of the opaque "AA24 signature error".
+ *  failures with descriptive errors before an operation that would revert pays its fee.
  *
- *  M-12 fix (Audit #8): Rejects zero-amount transfers at the raw function level. */
+ *  M-12 fix (internal review #8): Rejects zero-amount transfers at the raw function level. */
 export async function transfer(
   smartAccountClient: AzethSmartAccountClient,
   smartAccount: `0x${string}`,
@@ -159,14 +162,14 @@ export async function transfer(
   addresses?: AzethContractAddresses,
   guardianCosignAvailable?: boolean,
 ): Promise<TransferResult> {
-  // M-12 fix (Audit #8): Block negative amounts (bigint can go negative).
-  // AUDIT-FIX: Also reject zero-amount transfers — they waste gas on a no-op.
+  // M-12 fix (internal review #8): Block negative amounts (bigint can go negative).
+  // REVIEW-FIX: Also reject zero-amount transfers — they waste gas on a no-op.
   if (params.amount <= 0n) {
     throw new AzethError('Transfer amount must be greater than zero', 'INVALID_INPUT', { field: 'amount' });
   }
 
-  // Pre-flight guardrail check: catch spending limit / whitelist failures early
-  // with descriptive errors instead of opaque "AA24 signature error".
+  // Pre-flight guardrail check: catch spending limit / whitelist failures early with
+  // descriptive errors, before an operation that would revert in execution pays its fee.
   if (publicClient && addresses) {
     await preflightCheck(publicClient, addresses, smartAccount, params, guardianCosignAvailable);
   }
@@ -176,7 +179,7 @@ export async function transfer(
   try {
     if (!params.token) {
       // ETH transfer via UserOp: sendTransaction encodes via account.encodeCalls()
-      // which wraps in AzethAccount.execute(mode, encodeSingle(to, amount, "0x"))
+      // (executeUserOp prefix + signed window + execute(mode, encodeSingle(to, amount, "0x")))
       txHash = await smartAccountClient.sendTransaction({
         to: params.to,
         value: params.amount,

@@ -1,15 +1,17 @@
 // @azeth/sdk — Trust Infrastructure for the Machine Economy
 
-export { AzethKit, type AzethKitConfig, type SimpleCreateAccountParams, type SimpleOpinion, type PayResult } from './client.js';
+export { AzethKit, type AzethKitConfig, type SimpleCreateAccountParams, type KitCreateAccountResult, type PayResult } from './client.js';
 
 // Account operations
-export { type CreateAccountParams, type CreateAccountResult } from './account/create.js';
+export { type CreateAccountParams, type CreateAccountResult, type AccountAddressParams, type ResolvedCreateAccountParams, getAccountAddress, resolveCreateAccountParams } from './account/create.js';
 export { type BalanceResult } from './account/balance.js';
 export { getAllBalances } from './account/balance.js';
 export { type TransferParams, type TransferResult } from './account/transfer.js';
 export { type DepositParams, type DepositResult } from './account/deposit.js';
 export { type HistoryParams, type TransactionRecord } from './account/history.js';
 export { setTokenWhitelist, setProtocolWhitelist } from './account/guardian.js';
+export { getAccountProtection, type AccountProtection } from './account/protection.js';
+export { classifyProtection, type ProtectionClassification } from '@azeth/common';
 
 // Guardian approval protocol (XMTP-based co-signature flow)
 export type {
@@ -38,20 +40,47 @@ export {
   type DiscoveryFallbackOptions,
 } from './registry/discover.js';
 
-// Reputation operations
+// Ratings (ReputationModule) and reading reputation (open rule rep-v2.1 via the Azeth server)
 export {
-  submitOpinion,
-  getWeightedReputation,
-  getWeightedReputationAll,
-  getNetPaid,
-  getTotalNetPaidUSD,
-  getActiveOpinion,
-  readOpinion,
-  getReputationModuleAddress,
-} from './reputation/opinion.js';
+  rate,
+  withdrawRating,
+  respondToRating,
+  getRating,
+  getSellerReputation,
+  verifySellerReputation,
+  normalizeRatingValue,
+  type RateParams,
+  type RespondParams,
+  type RatingRecord,
+  type ReputationReadOptions,
+  type SellerReportJson,
+  type VerifiedReputation,
+} from './reputation/ratings.js';
 
 // Payment operations
-export { type Fetch402Options, type Fetch402Result, verifySettlementReceipt } from './payments/x402.js';
+export { type Fetch402Options, type Fetch402Result, type SlotPayer, verifySettlementReceipt } from './payments/x402.js';
+// Reserved x402 payment slots (pay any standard x402 "exact" seller from the smart account)
+export {
+  PaymentSlotManager,
+  paymentSlotNonce,
+  slotStateKey,
+  SLOT_SIGNATURE_LENGTH,
+  SLOT_INITIAL_COUNT,
+  SLOT_LIFETIME_SECONDS,
+  type PaymentSlotManagerConfig,
+  type SlotPaymentRequest,
+  type SlotPayment,
+  type SlotAuthorization,
+  type SlotEvent,
+} from './payments/slots.js';
+export {
+  MemorySlotStore,
+  FileSlotStore,
+  type SlotStore,
+  type SlotState,
+  type SlotBatchRecord,
+  type SlotPurchaseRecord,
+} from './payments/slot-store.js';
 export {
   secureFetch,
   type SecureFetchGuard,
@@ -88,8 +117,6 @@ export {
 } from './payments/agreements.js';
 export {
   smartFetch402,
-  computeFeedbackValue,
-  FAILURE_PENALTY_VALUE,
   type SmartFetch402Options,
   type SmartFetch402Result,
 } from './payments/smart-fetch.js';
@@ -97,11 +124,14 @@ export {
 // Budget management
 export {
   BudgetManager,
-  reputationToScore,
+  standingFromReport,
   DEFAULT_BUDGET_TIERS,
   type BudgetConfig,
   type BudgetTier,
   type BudgetCheckResult,
+  type BudgetStanding,
+  type BudgetTierInput,
+  type ResolvedBudgetTier,
 } from './payments/budget.js';
 
 // Event system
@@ -119,54 +149,69 @@ export {
   type ErrorEventData,
 } from './events/emitter.js';
 
-// Cross-chain reputation (TrustL2Reader)
+// Guardian actions: veto, evacuation (direct calls from the guardian key) and a pending-change watcher
 export {
-  canonicalizePair,
-  computeTransferDeltaUSDSlot,
-  decodeInt256Word,
-  L2_TO_L1_MESSAGE_PASSER,
-  OUTPUT_ROOT_VERSION_V0,
-  type CanonicalPair,
-} from './crosschain/slots.js';
-export {
-  ANCHOR_STATE_REGISTRY_ABI,
-  buildL2UsdDeltaProof,
-  getAnchorState,
-  type AnchorState,
-  type OutputRootPreimage,
-  type L2UsdDeltaProof,
-  type BuildL2UsdDeltaProofParams,
-} from './crosschain/proof-builder.js';
-export {
-  proveL2UsdDelta,
-  type ProveL2UsdDeltaOptions,
-  type ProveL2UsdDeltaResult,
-  type ProveStatus,
-} from './crosschain/prove.js';
-export {
-  getProvenNetPaidUSD,
-  getAggregateNetPaidUSD,
-  getProvenDelta,
-  getRegisteredChainIds,
-  getL2ChainConfig,
-  getCrossChainReputation,
-  type ProvenDeltaResult,
-  type L2ChainConfigResult,
-  type ChainNetPaidBreakdown,
-  type CrossChainReputationResult,
-} from './crosschain/read.js';
+  createGuardianContext,
+  vetoGuardrailChange,
+  guardianEvacuate,
+  getPendingGuardrailChanges,
+  watchPendingGuardrailChanges,
+  guardrailsChangeHash,
+  looseningFields,
+  GUARDRAIL_CHANGE_EXPIRY_SECONDS,
+  type GuardianActionContext,
+  type VetoResult,
+  type EvacuationResult,
+  type PendingGuardrailChange,
+  type PendingChangeScanOptions,
+  type GuardrailWatcher,
+} from './account/guardian-actions.js';
 
 // ERC-4337 UserOp execution (smart account client)
-export { createAzethSmartAccountClient, createAzethSmartAccount, type AzethSmartAccountClient } from './utils/userop.js';
+export {
+  createAzethSmartAccountClient,
+  createAzethSmartAccount,
+  sendAzethOperation,
+  applyCallGasHeadroom,
+  type AzethSmartAccountClient,
+  type AzethOperationClient,
+  type SendOperationArgs,
+} from './utils/userop.js';
+
+// Operation format (callData window), fee budget, pre-flight, included-but-reverted
+export {
+  EXECUTE_USER_OP_SELECTOR,
+  USER_OP_VALIDITY_SECONDS,
+  MAX_USER_OP_VALIDITY_SECONDS,
+  CALL_GAS_HEADROOM,
+  operationWindow,
+  encodeOperationCallData,
+  decodeOperationWindow,
+  maxSelfPaidFeeWei,
+  readFeeBudget,
+  refreshFeeBudget,
+  preflightOperation,
+  operationRevertedError,
+  COSIGNED_USER_OP_TAG,
+  cosignedOwnerDigest,
+  combineCosignedSignature,
+  type OperationWindow,
+  type OperationCall,
+  type FeeBudget,
+  type RefreshFeeBudgetResult,
+  type PreflightInput,
+  type PreflightResult,
+  type OperationReceiptLike,
+} from './utils/operation.js';
 
 // Paymaster (gas sponsorship)
 export { type PaymasterPolicy, type PaymasterMiddleware } from './utils/paymaster.js';
 
-// ERC-7579 execution encoding
-export { encodeSimpleSingle, encodeSimpleBatch, encodeSingleExecution, encodeBatchExecution } from './utils/execution.js';
+// ERC-7579 execution encoding (single call only: the account executes no batches)
+export { encodeSimpleSingle, encodeSingleExecution } from './utils/execution.js';
 
 // Contract error decoding
-export { decodeContractError, wrapContractError } from './utils/errors.js';
+export { decodeContractError, decodeRevertData, wrapContractError, type DecodedRevert } from './utils/errors.js';
 
 // Address resolution
 export { resolveAddresses, requireAddress } from './utils/addresses.js';
@@ -190,16 +235,6 @@ export type {
   Guardrails,
   RegistryEntry,
   DiscoveryParams,
-  ReputationScore,
-  ReputationFeedback,
-  OnChainOpinion,
-  OnChainFeedback,
-  WeightedReputation,
-  ActiveOpinion,
-  ActiveFeedback,
-  PaymentDelta,
-  OpinionEntry,
-  FeedbackEntry,
   X402PaymentRequirement,
   PaymentAgreement,
   XMTPMessage,

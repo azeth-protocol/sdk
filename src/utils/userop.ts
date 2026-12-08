@@ -5,9 +5,10 @@ import {
   type Transport,
   type Account,
   type Hex,
-  encodeFunctionData,
+  type Hash,
   http,
   createNonceManager,
+  encodeFunctionData,
 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import {
@@ -21,11 +22,39 @@ import {
   type BundlerClient,
   type UserOperationRequest,
   type EstimateUserOperationGasParameters,
+  type UserOperation,
+  formatUserOperationRequest,
+  toPackedUserOperation,
 } from 'viem/account-abstraction';
-import { createSmartAccountClient, type SmartAccountClient as PermissionlessSmartAccountClient } from 'permissionless';
 import { AzethAccountAbi } from '@azeth/common/abis';
-import { AzethError, SUPPORTED_CHAINS, type ChainConfig, type SupportedChainName, getBundlerUrl, getPaymasterUrl, getServerBundlerUrl } from '@azeth/common';
-import { encodeSimpleSingle, encodeSimpleBatch, encodeSingleExecution, encodeBatchExecution } from './execution.js';
+import { createSmartAccountClient, type SmartAccountClient as PermissionlessSmartAccountClient } from 'permissionless';
+import {
+  AzethError,
+  SUPPORTED_CHAINS,
+  type ChainConfig,
+  type EnvRecord,
+  type SupportedChainName,
+  getBundlerUrl,
+  getPaymasterUrl,
+  getServerBundlerUrl,
+  hasHostedServer,
+  resolveBundlerUrlFromEnv,
+  resolvePaymasterUrlFromEnv,
+  BUNDLER_ENV_KEYS,
+} from '@azeth/common';
+import { assertBundlerServesChain, resolveOperationFees } from './bundler.js';
+import { decodeRevertData, getRevertData } from './errors.js';
+import {
+  CALL_GAS_HEADROOM,
+  chainTimeSeconds,
+  combineCosignedSignature,
+  cosignedOwnerDigest,
+  encodeOperationCallData,
+  operationRevertedError,
+  operationWindow,
+  preflightOperation,
+  type OperationCall,
+} from './operation.js';
 import { createPaymasterMiddleware, type PaymasterPolicy } from './paymaster.js';
 
 /** SmartAccountClient type with concrete SmartAccount (not `SmartAccount | undefined`).
@@ -36,28 +65,35 @@ export interface SmartAccountClientConfig {
   publicClient: PublicClient<Transport, Chain>;
   walletClient: WalletClient<Transport, Chain, Account>;
   smartAccountAddress: `0x${string}`;
+  /** Bundler URL for the public client's chain. A bundler serves ONE chain. Resolution: this value >
+   *  `AZETH_BUNDLER_URL_<CHAIN>` > `AZETH_BUNDLER_URL` (default chain only) > chain table + `PIMLICO_API_KEY`
+   *  > Azeth server proxy. An explicit URL (the first three) is asked once for `eth_chainId` and refused
+   *  when it serves another chain. */
   bundlerUrl?: string;
+  /** Paymaster URL for the public client's chain. Resolution: this value > `AZETH_PAYMASTER_URL_<CHAIN>` >
+   *  `AZETH_PAYMASTER_URL` (default chain only) > chain table + `PIMLICO_API_KEY`. */
   paymasterUrl?: string;
   /** Client-side sponsorship policy for paymaster gas sponsorship.
    *  Only applies when paymasterUrl is configured. */
   paymasterPolicy?: PaymasterPolicy;
-  /** Optional guardian co-signing key. When set, every UserOperation gets a
-   *  130-byte dual signature (owner 65 bytes + guardian 65 bytes), enabling
-   *  operations that exceed standard spending limits. */
+  /** Optional guardian co-signing key. When set, every UserOperation gets the
+   *  130-byte co-signed form (owner 65 bytes over the co-signed digest + guardian
+   *  65 bytes over the userOpHash), enabling operations above the standard limits. */
   guardianKey?: `0x${string}`;
-  /** Self-guardian fast path: when the account's on-chain guardian IS the owner EOA,
-   *  the owner signature doubles as the guardian signature (same key, same userOpHash
-   *  → byte-identical 65-byte ECDSA sig). Setting this appends a copy of the owner
-   *  signature to produce the 130-byte dual layout GuardianModule expects for
-   *  guardian-tier operations (batch executions, guardrail changes, stale-oracle
-   *  transfers) — without any separate guardian key. Adds no security and removes
-   *  none: the caller already holds the only key the guardian check verifies.
-   *  Ignored when guardianKey is set. */
+  /** Self-guardian path: when the account's on-chain guardian IS the owner EOA, the owner
+   *  key produces both parts of the 130-byte co-signed layout GuardianModule expects for
+   *  guardian-tier operations (above the standard limits, whitelist additions, stale-price
+   *  transfers): the owner part over the co-signed digest and the guardian part over the
+   *  userOpHash. Adds no security and removes none: the caller already holds the only key
+   *  the guardian check verifies. Ignored when guardianKey is set. */
   selfGuardianCosign?: boolean;
   /** Azeth server URL. Used as bundler fallback on testnet — the server
    *  proxies bundler requests using its own PIMLICO_API_KEY so developers
    *  don't need their own key for getting started. */
   serverUrl?: string;
+  /** GuardianModule address. When set, the pre-flight also checks the account's native gas-fee
+   *  budget before sending (otherwise only the bundler/EntryPoint does, with an opaque AA24). */
+  guardianModule?: `0x${string}`;
 }
 
 /**
@@ -69,9 +105,9 @@ export interface SmartAccountClientConfig {
  *
  * The signing flow matches GuardianModule expectations:
  * - Computes getUserOperationHash (ERC-4337 standard)
- * - Signs with walletClient.signMessage({ message: { raw: hash } })
- * - This produces sign(keccak256("\x19Ethereum Signed Message:\n32" + userOpHash))
- * - GuardianModule._splitSignature expects ECDSA owner sig as first 65 bytes
+ * - Owner-only: signs EIP-191(userOpHash) (65 bytes)
+ * - Co-signed (guardianKey / selfGuardianCosign): owner signs EIP-191(cosignedOwnerDigest(userOpHash)),
+ *   guardian signs EIP-191(userOpHash); owner part first (130 bytes)
  */
 export async function createAzethSmartAccount(
   publicClient: PublicClient<Transport, Chain>,
@@ -120,43 +156,28 @@ export async function createAzethSmartAccount(
       factoryData: undefined,
     }),
 
-    // Encode calls into AzethAccount.execute() callData
+    // Encode the call into the operation format of this account generation (DESIGN.md P4-1):
+    // executeUserOp.selector ‖ uint48 validAfter ‖ uint48 validUntil ‖ execute(bytes32(0), target ‖ value ‖ data).
+    // The window is part of the signed userOpHash and enforced by the EntryPoint; it is taken from the
+    // chain's clock (validAfter = now − 60 s, validUntil = validAfter + 10 min). One call per operation:
+    // the account executes no batches (refused in execution — the op would revert and pay its fee).
     encodeCalls: async (calls) => {
       if (calls.length === 0) {
         throw new AzethError('At least one call is required', 'INVALID_INPUT');
       }
-
-      if (calls.length === 1) {
-        const call = calls[0];
-        return encodeFunctionData({
-          abi: AzethAccountAbi,
-          functionName: 'execute',
-          args: [
-            encodeSimpleSingle(),
-            encodeSingleExecution(
-              call.to as `0x${string}`,
-              call.value ?? 0n,
-              (call.data ?? '0x') as Hex,
-            ),
-          ],
-        });
+      if (calls.length > 1) {
+        throw new AzethError(
+          'Azeth accounts execute exactly one call per operation; send the calls as separate operations.',
+          'INVALID_INPUT',
+          { calls: calls.length },
+        );
       }
-
-      // Batch execution: encode multiple calls into a single UserOp
-      return encodeFunctionData({
-        abi: AzethAccountAbi,
-        functionName: 'execute',
-        args: [
-          encodeSimpleBatch(),
-          encodeBatchExecution(
-            calls.map(c => ({
-              target: c.to as `0x${string}`,
-              value: c.value ?? 0n,
-              data: (c.data ?? '0x') as Hex,
-            })),
-          ),
-        ],
-      });
+      const call = calls[0]!;
+      const window = operationWindow(await chainTimeSeconds(publicClient));
+      return encodeOperationCallData(
+        { to: call.to as `0x${string}`, value: call.value ?? 0n, data: (call.data ?? '0x') as Hex },
+        window,
+      );
     },
 
     // Sign a personal message (EIP-191) via the owner EOA
@@ -177,27 +198,29 @@ export async function createAzethSmartAccount(
         userOperation: userOpForHash,
       });
 
-      // Sign with EIP-191 personal sign: this produces
-      // sign(keccak256("\x19Ethereum Signed Message:\n32" + hash))
-      // which matches GuardianModule's ecrecover(hash.toEthSignedMessageHash(), v, r, s)
-      const ownerSig = await walletClient.signMessage({ message: { raw: hash } });
-
-      // Guardian co-signature: append 65-byte guardian sig to produce 130-byte dual signature
+      // Co-signed form (GuardianModule A3-4): the owner signs EIP-191 of
+      // keccak256(COSIGNED_USER_OP_TAG ‖ userOpHash) and the guardian signs EIP-191 of userOpHash.
+      // The owner part is useless as an owner-only signature, so a bundler cannot strip the guardian
+      // part and have the operation included as owner-only.
       if (guardianKey) {
+        const ownerSig = await walletClient.signMessage({ message: { raw: cosignedOwnerDigest(hash) } });
         const guardianAccount = privateKeyToAccount(guardianKey);
         const guardianSig = await guardianAccount.signMessage({ message: { raw: hash } });
-        // Concatenate: ownerSig (0x + 128 hex chars) + guardianSig (128 hex chars, no 0x prefix)
-        return (ownerSig + guardianSig.slice(2)) as Hex;
+        return combineCosignedSignature(ownerSig, guardianSig);
       }
 
-      // Self-guardian fast path: guardian == owner, so the guardian signature over the
-      // same userOpHash is byte-identical to the owner signature — duplicate it to form
-      // the 130-byte dual layout. No second signing operation, no key duplication.
+      // Self-guardian: the guardian IS the owner EOA. The owner key signs both parts — the owner part
+      // over the co-signed digest, the guardian part over the userOpHash (two different signatures).
       if (selfGuardianCosign) {
-        return (ownerSig + ownerSig.slice(2)) as Hex;
+        const ownerSig = await walletClient.signMessage({ message: { raw: cosignedOwnerDigest(hash) } });
+        const guardianSig = await walletClient.signMessage({ message: { raw: hash } });
+        return combineCosignedSignature(ownerSig, guardianSig);
       }
 
-      return ownerSig;
+      // Owner-only form: EIP-191 personal sign of the userOpHash,
+      // sign(keccak256("\x19Ethereum Signed Message:\n32" + hash)) — GuardianModule recovers it from
+      // userOpHash.toEthSignedMessageHash().
+      return walletClient.signMessage({ message: { raw: hash } });
     },
 
     // Sign typed data via the owner EOA
@@ -206,10 +229,10 @@ export async function createAzethSmartAccount(
     },
 
     // 65-byte dummy signature for gas estimation.
-    // Must be a valid ECDSA signature (r=1, s=1, v=27) so tryRecover succeeds
-    // and the full validateUserOp code path executes (guardrails, oracle, etc.).
-    // An all-0xFF stub triggers ECDSAInvalidSignatureS, taking a short path that
-    // causes the bundler to underestimate verificationGasLimit (AA26).
+    // Must be a well-formed ECDSA signature (r=1, s=1, v=27) so tryRecover runs its full
+    // path. validateUserOp prices the fee budget even with an invalid signature (gas
+    // estimation with stubs), so the estimate covers the validation work; the guardrail
+    // checks themselves run in execution (enforceUserOp) and are covered by callGasLimit.
     getStubSignature: async () => {
       const stub65 = ('0x' + '00'.repeat(31) + '01' + '00'.repeat(31) + '01' + '1b') as Hex;
       if (guardianKey || selfGuardianCosign) {
@@ -258,8 +281,20 @@ export async function createAzethSmartAccount(
           return {
             ...estimate,
             verificationGasLimit: applyVerificationGasBuffer(estimate.verificationGasLimit),
+            callGasLimit: applyCallGasHeadroom(estimate.callGasLimit),
           };
         } catch {
+          // Guardian-tier operations: the guardian co-signature is checked in EXECUTION against the
+          // real userOpHash, so a bundler simulating with a stub signature sees the execution revert
+          // and cannot estimate. When this client co-signs, estimate locally instead: execution gas by
+          // simulating executeUserOp with a correctly co-signed provisional op.
+          if (guardianKey || selfGuardianCosign) {
+            try {
+              return await estimateCosignedLocally(publicClient, smartAccountRef, userOperation);
+            } catch {
+              return undefined;
+            }
+          }
           return undefined;
         }
       },
@@ -268,6 +303,61 @@ export async function createAzethSmartAccount(
 
   smartAccountRef = account;
   return account;
+}
+
+/** Provisional limits used to sign the op for a local simulation (the hash covers them). */
+const LOCAL_ESTIMATE_PROVISIONAL_CALL_GAS = 3_000_000n;
+/** verificationGasLimit used for locally estimated (co-signed) operations: validation reads the owner
+ *  signature, the fee ring (13 words) and writes one bucket — about 80–135k cold. Unused verification
+ *  gas is not penalised by EntryPoint v0.7. */
+export const LOCAL_VERIFICATION_GAS_LIMIT = 300_000n;
+/** preVerificationGas used for locally estimated (co-signed) operations. A bundler may require more
+ *  (it prices calldata and, on OP-stack chains, the L1 data fee); it then refuses the operation (no fee). */
+export const LOCAL_PRE_VERIFICATION_GAS = 120_000n;
+
+/** Estimate a co-signed operation without the bundler: sign a provisional version in the co-signed form
+ *  (owner over the co-signed digest, guardian over its real userOpHash), simulate `executeUserOp` from the EntryPoint with `eth_estimateGas`, add the
+ *  execution headroom. Throws when the simulation reverts (the operation would fail anyway). */
+async function estimateCosignedLocally(
+  publicClient: PublicClient<Transport, Chain>,
+  account: SmartAccount,
+  userOperation: UserOperationRequest,
+): Promise<{ callGasLimit: bigint; verificationGasLimit: bigint; preVerificationGas: bigint;
+  paymasterVerificationGasLimit?: bigint; paymasterPostOpGasLimit?: bigint }> {
+  const hasPaymaster = Boolean((userOperation as { paymaster?: `0x${string}` }).paymaster);
+  const provisional = {
+    ...userOperation,
+    sender: account.address,
+    callGasLimit: LOCAL_ESTIMATE_PROVISIONAL_CALL_GAS,
+    verificationGasLimit: LOCAL_VERIFICATION_GAS_LIMIT,
+    preVerificationGas: LOCAL_PRE_VERIFICATION_GAS,
+    // Zero fees: this provisional op is signed and handed to the RPC node for the simulation. If anyone
+    // submitted it, it would perform exactly the intended call and pay no fee from the account.
+    maxFeePerGas: 0n,
+    maxPriorityFeePerGas: 0n,
+    ...(hasPaymaster ? { paymasterVerificationGasLimit: 100_000n, paymasterPostOpGasLimit: 100_000n } : {}),
+  } as UserOperation<'0.7'>;
+  const chainId = publicClient.chain?.id;
+  if (!chainId) throw new AzethError('Public client must have a chain configured', 'NETWORK_ERROR');
+  const signature = await account.signUserOperation(provisional as Parameters<SmartAccount['signUserOperation']>[0]);
+  const hash = getUserOperationHash({
+    chainId, entryPointAddress: entryPoint07Address, entryPointVersion: '0.7', userOperation: provisional,
+  });
+  const gas = await publicClient.estimateGas({
+    account: entryPoint07Address,
+    to: account.address,
+    data: encodeFunctionData({
+      abi: AzethAccountAbi,
+      functionName: 'executeUserOp',
+      args: [toPackedUserOperation({ ...provisional, signature }), hash],
+    }),
+  });
+  return {
+    callGasLimit: applyCallGasHeadroom(gas),
+    verificationGasLimit: LOCAL_VERIFICATION_GAS_LIMIT,
+    preVerificationGas: LOCAL_PRE_VERIFICATION_GAS,
+    ...(hasPaymaster ? { paymasterVerificationGasLimit: 100_000n, paymasterPostOpGasLimit: 100_000n } : {}),
+  };
 }
 
 /**
@@ -301,6 +391,14 @@ export function applyVerificationGasBuffer(verificationGasLimit: bigint): bigint
   return (verificationGasLimit * VERIFICATION_GAS_BUFFER_NUMERATOR) / VERIFICATION_GAS_BUFFER_DENOMINATOR;
 }
 
+/** Add the execution-check headroom ({@link CALL_GAS_HEADROOM}) to a bundler `callGasLimit` estimate.
+ *  The guardrail checks run in execution since the validation/execution split; their cost depends on
+ *  storage that may be cold at inclusion time, and running out of call gas means "included, reverted,
+ *  fee paid". */
+export function applyCallGasHeadroom(callGasLimit: bigint): bigint {
+  return callGasLimit + CALL_GAS_HEADROOM;
+}
+
 /**
  * Create a permissionless SmartAccountClient for an AzethAccount.
  *
@@ -329,42 +427,61 @@ export async function createAzethSmartAccountClient(
   const chainName = (Object.entries(SUPPORTED_CHAINS) as [SupportedChainName, ChainConfig][])
     .find(([, c]) => c.id === chainId)?.[0];
 
-  // Resolve bundler URL: explicit config > env var > chain base URL + API key > error
+  const env: EnvRecord = (typeof globalThis.process !== 'undefined' ? globalThis.process.env : undefined) ?? {};
+
+  // Resolve bundler URL: explicit config > per-chain env var > generic env var (default chain only)
+  // > chain base URL + API key > server proxy > error.
+  // A bundler URL serves ONE chain: the generic AZETH_BUNDLER_URL is never applied to another chain.
   let resolvedBundlerUrl = bundlerUrl;
-  if (!resolvedBundlerUrl) {
-    if (chainName) {
-      const apiKey = typeof globalThis.process !== 'undefined'
-        ? globalThis.process.env?.['PIMLICO_API_KEY']
-        : undefined;
-      resolvedBundlerUrl = getBundlerUrl(chainName, apiKey);
+  // `explicitBundler` is set when the URL was given (config or environment) rather than derived from the
+  // chain table: only then can it belong to another chain, so only then is the bundler asked for its chain.
+  let explicitBundler: { envKey?: string } | undefined = bundlerUrl ? {} : undefined;
+  if (!resolvedBundlerUrl && chainName) {
+    const fromEnv = resolveBundlerUrlFromEnv(chainName, env);
+    if (fromEnv) {
+      resolvedBundlerUrl = fromEnv.url;
+      explicitBundler = { envKey: fromEnv.envKey };
+    } else {
+      resolvedBundlerUrl = getBundlerUrl(chainName, env['PIMLICO_API_KEY']);
     }
   }
-  // Fallback: use Azeth server bundler proxy (testnet gas sponsorship)
-  if (!resolvedBundlerUrl && config.serverUrl) {
+  // Fallback: use Azeth server bundler proxy (testnet gas sponsorship).
+  // Skipped on chains the hosted server does not serve (Arc testnet): a Pimlico key is required.
+  const proxyAvailable = !chainName || hasHostedServer(chainName);
+  if (!resolvedBundlerUrl && config.serverUrl && proxyAvailable) {
     resolvedBundlerUrl = getServerBundlerUrl(config.serverUrl, chainId);
+  }
+  if (!resolvedBundlerUrl && !proxyAvailable && chainName) {
+    throw new AzethError(
+      `No bundler configured for ${SUPPORTED_CHAINS[chainName].name} (chain ${chainId}): the Azeth server ` +
+      'has no bundler proxy for this chain. Set PIMLICO_API_KEY (Pimlico supports this chain) or ' +
+      `${BUNDLER_ENV_KEYS[chainName]}, or pass bundlerUrl in AzethKitConfig. Get a free key at https://dashboard.pimlico.io.`,
+      'INVALID_INPUT',
+      { chainId, chain: chainName },
+    );
   }
   if (!resolvedBundlerUrl) {
     throw new AzethError(
       'bundlerUrl is required for UserOperation submission. ' +
-      'Set PIMLICO_API_KEY or AZETH_BUNDLER_URL env var, or pass bundlerUrl in AzethKitConfig. ' +
+      `Set PIMLICO_API_KEY or ${chainName ? BUNDLER_ENV_KEYS[chainName] : 'AZETH_BUNDLER_URL'} env var, or pass bundlerUrl in AzethKitConfig. ` +
       'Get a free key at https://dashboard.pimlico.io or https://portal.cdp.coinbase.com.',
       'INVALID_INPUT',
       { chainId },
     );
   }
 
-  // Resolve paymaster URL: explicit config > env var > chain default (same as bundler for Pimlico)
+  // Defence in depth: an explicitly configured bundler is asked once which chain it serves. A bundler of
+  // another chain would answer every operation with "AA20 account not deployed".
+  if (explicitBundler) {
+    await assertBundlerServesChain({ bundlerUrl: resolvedBundlerUrl, chainId, envKey: explicitBundler.envKey });
+  }
+
+  // Resolve paymaster URL: explicit config > per-chain env var > generic env var (default chain only)
+  // > chain default (same endpoint as the bundler for Pimlico)
   let resolvedPaymasterUrl = config.paymasterUrl;
-  if (!resolvedPaymasterUrl) {
-    resolvedPaymasterUrl = typeof globalThis.process !== 'undefined'
-      ? globalThis.process.env?.['AZETH_PAYMASTER_URL']
-      : undefined;
-    if (!resolvedPaymasterUrl && chainName) {
-      const apiKey = typeof globalThis.process !== 'undefined'
-        ? globalThis.process.env?.['PIMLICO_API_KEY']
-        : undefined;
-      resolvedPaymasterUrl = getPaymasterUrl(chainName, apiKey);
-    }
+  if (!resolvedPaymasterUrl && chainName) {
+    resolvedPaymasterUrl = resolvePaymasterUrlFromEnv(chainName, env)?.url
+      ?? getPaymasterUrl(chainName, env['PIMLICO_API_KEY']);
   }
 
   // Bundler client used by the smart account's estimateGas hook to apply the
@@ -383,12 +500,24 @@ export async function createAzethSmartAccountClient(
     config.selfGuardianCosign,
   );
 
+  const bundlerUrlForFees = resolvedBundlerUrl;
+
   // Build SmartAccountClient config with optional paymaster
   const clientConfig: Parameters<typeof createSmartAccountClient>[0] = {
     account: smartAccount,
     chain: publicClient.chain,
     bundlerTransport: http(resolvedBundlerUrl),
     client: publicClient,
+    // Fees: the bundler's own price when it quotes one (hosted bundlers refuse fees below their minimum,
+    // which can be far above the chain's estimate), otherwise twice the chain estimate (viem's default).
+    // prepareUserOperation runs this hook before gas estimation, the paymaster and the signature, so the
+    // signed operation and the pre-flight's fee-budget check see the same values.
+    userOperation: {
+      estimateFeesPerGas: async () => {
+        const fees = await resolveOperationFees(publicClient, bundlerUrlForFees);
+        return { maxFeePerGas: fees.maxFeePerGas, maxPriorityFeePerGas: fees.maxPriorityFeePerGas };
+      },
+    },
   };
 
   // Wire paymaster middleware when URL is available.
@@ -400,6 +529,18 @@ export async function createAzethSmartAccountClient(
 
   const client = createSmartAccountClient(clientConfig);
 
+  // Every state-changing SDK call goes through sendTransaction. It is replaced by a flow that
+  // pre-flights the SIGNED operation (fee budget + execution simulation) before it is sent, and
+  // that reports an included-but-reverted operation (fee paid) as an error instead of a tx hash.
+  // permissionless' own sendTransaction returns the hash even when UserOperationEvent.success is false.
+  const sendTransaction = async (args: SendOperationArgs): Promise<Hash> => sendAzethOperation(
+    client as unknown as AzethOperationClient,
+    publicClient,
+    toOperationCall(args),
+    { guardianModule: config.guardianModule },
+  );
+  Object.assign(client, { sendTransaction });
+
   // The verification-gas buffer is applied via the smart account's estimateGas hook
   // (see createAzethSmartAccount), NOT a trailing client.extend: permissionless binds
   // sendUserOperation/prepareUserOperation to the inner bundler client, so a trailing
@@ -407,4 +548,93 @@ export async function createAzethSmartAccountClient(
   // AA26 on cold daily-spend slots). The hook runs inside prepareUserOperation, before
   // the paymaster and owner signatures, so the buffered limit is covered by both.
   return client as AzethSmartAccountClient;
+}
+
+/** Arguments accepted by the Azeth smart account client's `sendTransaction`: a single call, either
+ *  flat (`{ to, value, data }`) or as a one-element `calls` array. */
+export type SendOperationArgs =
+  | { to: `0x${string}`; value?: bigint; data?: Hex }
+  | { calls: readonly { to: `0x${string}`; value?: bigint; data?: Hex }[] };
+
+function toOperationCall(args: SendOperationArgs): OperationCall {
+  if ('calls' in args) {
+    if (args.calls.length !== 1) {
+      throw new AzethError(
+        'Azeth accounts execute exactly one call per operation; send the calls as separate operations.',
+        'INVALID_INPUT',
+        { calls: args.calls.length },
+      );
+    }
+    const call = args.calls[0]!;
+    return { to: call.to, value: call.value ?? 0n, data: call.data ?? '0x' };
+  }
+  return { to: args.to, value: args.value ?? 0n, data: args.data ?? '0x' };
+}
+
+/** The bundler-client surface {@link sendAzethOperation} needs. */
+export interface AzethOperationClient {
+  account: SmartAccount;
+  prepareUserOperation: (args: { calls: readonly OperationCall[] }) => Promise<UserOperation<'0.7'>>;
+  request: (args: { method: 'eth_sendUserOperation'; params: [unknown, `0x${string}`] }, options?: { retryCount?: number }) => Promise<Hash>;
+  waitForUserOperationReceipt: (args: { hash: Hash }) => Promise<{
+    success: boolean;
+    userOpHash: Hash;
+    actualGasCost: bigint;
+    reason?: string | undefined;
+    receipt: { transactionHash: Hash };
+  }>;
+}
+
+/** Send one call as a UserOperation: prepare (bundler estimate) → sign → pre-flight → send → wait.
+ *
+ *  - Pre-flight ({@link preflightOperation}) runs on the exact signed operation; a failure throws with
+ *    `details.feePaid = false` and nothing is sent.
+ *  - An operation that is included but reverts throws `OPERATION_REVERTED` with `details.feePaid = true`
+ *    and the fee actually paid.
+ *
+ *  @returns The transaction hash of the bundle that included the successful operation
+ */
+export async function sendAzethOperation(
+  client: AzethOperationClient,
+  publicClient: PublicClient<Transport, Chain>,
+  call: OperationCall,
+  options?: { guardianModule?: `0x${string}` },
+): Promise<Hash> {
+  let prepared: UserOperation<'0.7'>;
+  try {
+    prepared = await client.prepareUserOperation({ calls: [call] });
+  } catch (err: unknown) {
+    // The bundler simulates execution while estimating gas: a decodable revert there is the same
+    // refusal the pre-flight would report — nothing was sent, no fee.
+    const revertData = getRevertData(err);
+    const decoded = revertData ? decodeRevertData(revertData) : undefined;
+    if (decoded) {
+      throw new AzethError(
+        `${decoded.message} Not sent: if included it would revert and still pay its gas fee.`,
+        decoded.code,
+        { stage: 'preflight', feePaid: false, reason: decoded.errorName, revertData },
+      );
+    }
+    throw err;
+  }
+  const signature = await client.account.signUserOperation(prepared as Parameters<SmartAccount['signUserOperation']>[0]);
+  const signed = { ...prepared, signature } as UserOperation<'0.7'>;
+
+  await preflightOperation({
+    publicClient,
+    userOperation: signed,
+    guardianModule: options?.guardianModule,
+    callValue: call.value ?? 0n,
+  });
+
+  const userOpHash = await client.request(
+    {
+      method: 'eth_sendUserOperation',
+      params: [formatUserOperationRequest(signed), client.account.entryPoint.address],
+    },
+    { retryCount: 0 },
+  );
+  const receipt = await client.waitForUserOperationReceipt({ hash: userOpHash });
+  if (!receipt.success) throw operationRevertedError(receipt);
+  return receipt.receipt.transactionHash;
 }

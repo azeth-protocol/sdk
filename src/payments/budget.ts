@@ -1,19 +1,22 @@
-/** Reputation-aware budget manager for x402 payments.
+/** Client-side budget manager for x402 payments.
  *
- *  Provides per-transaction and per-session spending limits that scale
- *  with the target service's on-chain reputation. Higher reputation =
- *  higher trust = higher allowed spending.
+ *  Per-transaction and per-session soft limits chosen from the seller's standing in the caller's OWN view
+ *  (rule rep-v2.1: a score in [−100, 100] from the caller's payment history, often absent) and its public
+ *  complaints. The mapping is explicit (see {@link BudgetManager.resolveTier}):
+ *  - complaints flagged for new agents (`avoidForNewAgents`) → the most restrictive tier;
+ *  - no own view (no score) → the default limit for unknown sellers (`unknownReputationLimit`);
+ *  - a negative own-view score → the most restrictive tier;
+ *  - a score in [0, 100] → the first tier whose `minReputation` it reaches (as before).
  *
- *  Budget tiers are configurable and layer ON TOP of the Guardian Module's
- *  on-chain dailySpendLimitUSD (which is the hard ceiling that can't be bypassed).
- *  This is a client-side soft limit for convenience and safety.
+ *  These limits layer ON TOP of the account's on-chain limits (per-payment cap and the limit for any 24 hours,
+ *  enforced by the GuardianModule); they are a client-side convenience, not a guarantee.
  */
 
 import { AzethError } from '@azeth/common';
 
-/** A single budget tier: reputation threshold → per-transaction limit */
+/** A single budget tier: own-view score threshold → per-transaction limit */
 export interface BudgetTier {
-  /** Minimum reputation score to qualify for this tier (0-100) */
+  /** Minimum own-view score to qualify for this tier (0-100; negative scores never reach a tier) */
   minReputation: number;
   /** Maximum payment per transaction in token smallest unit (e.g., USDC 6 decimals) */
   maxPerTransaction: bigint;
@@ -39,8 +42,32 @@ export interface BudgetConfig {
   /** Whether to enforce budget checks (default: true).
    *  When false, budget is tracked but not enforced. */
   enforce?: boolean;
-  /** Fallback per-tx limit when reputation is unknown (default: bronze tier) */
+  /** Per-tx limit when the caller has no own view of the seller (no score); default $0.10 USDC */
   unknownReputationLimit?: bigint;
+}
+
+/** What the budget knows about a seller: the caller's own-view score and the complaint filter. */
+export interface BudgetStanding {
+  /** The caller's own-view score S_b in [−100, 100]; null or undefined when there is no own view. */
+  ownViewScore?: number | null;
+  /** True when the seller's open complaints trip the new-agent filter (`complaints.avoidForNewAgents`). */
+  avoidForNewAgents?: boolean;
+}
+
+/** Input of the budget tier lookup: an own-view score, a full standing, or nothing (no own view). */
+export type BudgetTierInput = number | BudgetStanding | null | undefined;
+
+/** The tier chosen for a seller and why. */
+export interface ResolvedBudgetTier {
+  label: string;
+  maxPerTransaction: bigint;
+  /** 'complaints' | 'no-own-view' | 'negative-score' | 'tier' */
+  rule: 'complaints' | 'no-own-view' | 'negative-score' | 'tier';
+}
+
+/** Build a {@link BudgetStanding} from a served rep-v2.1 report (`kit.getReputation`). */
+export function standingFromReport(report: { ownView: { score: number | null } | null; complaints: { avoidForNewAgents: boolean } }): BudgetStanding {
+  return { ownViewScore: report.ownView?.score ?? null, avoidForNewAgents: report.complaints.avoidForNewAgents };
 }
 
 /** Result of a budget check */
@@ -98,7 +125,7 @@ export class BudgetManager {
    *  Serializes concurrent async operations so that checkBudget + recordSpend
    *  cannot be interleaved by parallel payment flows (TOCTOU prevention).
    *
-   *  Audit #10: Timeout prevents permanent deadlock if fn() never resolves.
+   *  Internal review #10: Timeout prevents permanent deadlock if fn() never resolves.
    *  120s allows for full smart_pay cycle: discovery + on-chain settlement +
    *  UserOp bundling + retries + reputation feedback.
    *
@@ -132,10 +159,10 @@ export class BudgetManager {
   /** Check if a payment is within budget.
    *
    *  @param amount - Payment amount in token smallest unit
-   *  @param serviceReputation - Service's reputation score (0-100), or undefined if unknown
+   *  @param standing - The seller's own-view score or standing (undefined = no own view)
    *  @returns Budget check result with allowed/denied and reason
    */
-  checkBudget(amount: bigint, serviceReputation?: number): BudgetCheckResult {
+  checkBudget(amount: bigint, standing?: BudgetTierInput): BudgetCheckResult {
     const sessionRemaining = this._maxPerSession - this._sessionSpent;
 
     // Check session limit
@@ -148,16 +175,15 @@ export class BudgetManager {
       return this._enforce ? result : { ...result, allowed: true };
     }
 
-    // Find matching tier
-    const tier = this._findTier(serviceReputation);
-    const maxAllowed = tier?.maxPerTransaction ?? this._unknownLimit;
-    const tierLabel = tier?.label ?? 'unknown';
+    const resolved = this.resolveTier(standing);
+    const maxAllowed = resolved.maxPerTransaction;
+    const tierLabel = resolved.label;
 
     // Check per-transaction limit
     if (amount > maxAllowed) {
       const result: BudgetCheckResult = {
         allowed: false,
-        reason: `Amount ${amount} exceeds ${tierLabel} tier limit of ${maxAllowed} (reputation: ${serviceReputation ?? 'unknown'})`,
+        reason: `Amount ${amount} exceeds ${tierLabel} tier limit of ${maxAllowed} (${resolved.rule === 'tier' ? 'own-view score' : resolved.rule})`,
         tier: tierLabel,
         maxAllowed,
         sessionRemaining,
@@ -207,34 +233,34 @@ export class BudgetManager {
     this._history = [];
   }
 
-  /** Get the per-transaction limit for a given reputation score */
-  getLimitForReputation(reputation?: number): bigint {
-    return this._findTier(reputation)?.maxPerTransaction ?? this._unknownLimit;
+  /** Get the per-transaction limit for a seller's own-view score or standing */
+  getLimitForReputation(standing?: BudgetTierInput): bigint {
+    return this.resolveTier(standing).maxPerTransaction;
   }
 
-  private _findTier(reputation?: number): BudgetTier | undefined {
-    if (reputation === undefined || reputation === null) return undefined;
-    // Tiers are sorted by minReputation descending — first match wins
-    for (const tier of this._tiers) {
-      if (reputation >= tier.minReputation) {
-        return tier;
-      }
+  /** The explicit tier rule: complaints flagged for new agents → most restrictive tier; no own view → the
+   *  unknown-seller limit; a negative score → most restrictive tier; a score in [0, 100] → first tier reached. */
+  resolveTier(standing?: BudgetTierInput): ResolvedBudgetTier {
+    const s: BudgetStanding = typeof standing === 'number' ? { ownViewScore: standing } : (standing ?? {});
+    if (s.avoidForNewAgents) return { ...this._mostRestrictive(), rule: 'complaints' };
+    const score = s.ownViewScore;
+    if (score === undefined || score === null || !Number.isFinite(score)) {
+      return { label: 'unknown', maxPerTransaction: this._unknownLimit, rule: 'no-own-view' };
     }
-    return undefined;
+    if (score < 0) return { ...this._mostRestrictive(), rule: 'negative-score' };
+    const clamped = Math.min(score, 100);
+    for (const tier of this._tiers) {
+      if (clamped >= tier.minReputation) return { label: tier.label, maxPerTransaction: tier.maxPerTransaction, rule: 'tier' };
+    }
+    return { label: 'unknown', maxPerTransaction: this._unknownLimit, rule: 'no-own-view' };
   }
-}
 
-/** Compute a reputation score (0-100) from on-chain summary data.
- *
- *  Converts the raw summaryValue/summaryValueDecimals from the ERC-8004
- *  Reputation Registry into a 0-100 integer score suitable for budget tier lookup.
- */
-export function reputationToScore(summaryValue: bigint, summaryValueDecimals: number): number {
-  if (summaryValueDecimals === 0) {
-    const val = Number(summaryValue);
-    return Math.max(0, Math.min(100, val));
+  /** The tier with the smallest per-transaction limit (the unknown-seller limit counts too). */
+  private _mostRestrictive(): { label: string; maxPerTransaction: bigint } {
+    let best = { label: 'unknown', maxPerTransaction: this._unknownLimit };
+    for (const t of this._tiers) {
+      if (t.maxPerTransaction < best.maxPerTransaction) best = { label: t.label, maxPerTransaction: t.maxPerTransaction };
+    }
+    return best;
   }
-  const divisor = 10n ** BigInt(summaryValueDecimals);
-  const score = Number(summaryValue) / Number(divisor);
-  return Math.max(0, Math.min(100, Math.round(score)));
 }

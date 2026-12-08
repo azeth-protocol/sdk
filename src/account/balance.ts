@@ -118,10 +118,21 @@ interface TokenMeta { symbol: string; decimals: number }
 
 const NATIVE_ETH = '0x0000000000000000000000000000000000000000';
 
+/** Native gas token symbol from the client's viem chain ('ETH' unless the chain says otherwise, e.g. Arc: 'USDC'). */
+function nativeSymbolOf(publicClient: PublicClient<Transport, Chain>): string {
+  return publicClient.chain?.nativeCurrency?.symbol ?? 'ETH';
+}
+
+/** ERC-20 that mirrors the native balance, declared by the viem chain (`custom.nativeErc20Alias`, Arc only). */
+function nativeErc20AliasOf(publicClient: PublicClient<Transport, Chain>): `0x${string}` | undefined {
+  const alias = publicClient.chain?.custom?.['nativeErc20Alias'];
+  return typeof alias === 'string' ? (alias as `0x${string}`) : undefined;
+}
+
 /** Build a token address → metadata map for the given chain */
-function buildTokenMeta(chainName: SupportedChainName): Record<string, TokenMeta> {
+function buildTokenMeta(chainName: SupportedChainName, nativeSymbol: string): Record<string, TokenMeta> {
   const meta: Record<string, TokenMeta> = {
-    [NATIVE_ETH]: { symbol: 'ETH', decimals: 18 },
+    [NATIVE_ETH]: { symbol: nativeSymbol, decimals: 18 },
   };
   const chainTokens = TOKENS[chainName];
   if (chainTokens.USDC) {
@@ -131,6 +142,24 @@ function buildTokenMeta(chainName: SupportedChainName): Record<string, TokenMeta
     meta[chainTokens.WETH.toLowerCase()] = { symbol: 'WETH', decimals: 18 };
   }
   return meta;
+}
+
+/** USD counted twice in an account total when the chain mirrors its native balance as an
+ *  ERC-20 (Arc: native USDC + USDC at 0x3600…): the smaller of the two USD values, so the
+ *  corrected total keeps exactly one of them even if the oracle priced only one view. */
+function nativeAliasOverlapUSD(
+  balances: readonly { token: `0x${string}`; usdValue: bigint }[],
+  alias: `0x${string}` | undefined,
+): bigint {
+  if (!alias) return 0n;
+  let nativeUSD = 0n;
+  let aliasUSD = 0n;
+  for (const tb of balances) {
+    const t = tb.token.toLowerCase();
+    if (t === NATIVE_ETH) nativeUSD += tb.usdValue;
+    else if (t === alias.toLowerCase()) aliasUSD += tb.usdValue;
+  }
+  return nativeUSD < aliasUSD ? nativeUSD : aliasUSD;
 }
 
 /** Format a bigint 18-decimal USD value to a human-readable string */
@@ -183,9 +212,10 @@ export async function getAllBalances(
       args: [owner],
     }));
     const rawBalances = result[0];
-    const grandTotalUSD = result[1];
+    let grandTotalUSD = result[1];
 
-    const meta = buildTokenMeta(chainName);
+    const meta = buildTokenMeta(chainName, nativeSymbolOf(publicClient));
+    const nativeAlias = nativeErc20AliasOf(publicClient);
     const accounts: AccountBalanceUSD[] = rawBalances.map((ab, i) => {
       // Deduplicate token entries: the on-chain oracle allocates balances[tokens.length+1]
       // and skips address(0) in the ERC-20 loop (already handled as native ETH at index 0).
@@ -198,12 +228,16 @@ export async function getAllBalances(
         seen.add(key);
         return true;
       });
+      // Native balance and its ERC-20 view are one asset: count its USD once.
+      const overlap = nativeAliasOverlapUSD(deduped, nativeAlias);
+      const totalUSD = ab.totalUSD - overlap;
+      grandTotalUSD -= overlap;
       return {
         account: ab.account,
         label: i === 0 ? 'EOA' : `Smart Account #${i}`,
         balances: deduped.map((tb) => mapTokenBalance(tb, meta)),
-        totalUSD: ab.totalUSD,
-        totalUSDFormatted: formatUSD(ab.totalUSD),
+        totalUSD,
+        totalUSDFormatted: formatUSD(totalUSD),
       };
     });
 
@@ -263,7 +297,7 @@ async function _fallbackGetAllBalances(
 
     balances.push({
       token: '0x0000000000000000000000000000000000000000' as `0x${string}`,
-      symbol: 'ETH',
+      symbol: nativeSymbolOf(publicClient),
       balance: ethBalance,
       balanceFormatted: formatTokenAmount(ethBalance, 18),
       usdValue: 0n,

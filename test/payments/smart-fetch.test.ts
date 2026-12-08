@@ -23,7 +23,7 @@ vi.mock('../../src/payments/secure-fetch.js', () => ({
   secureFetch: vi.fn(),
 }));
 
-import { smartFetch402, computeFeedbackValue, intentMatchesProvider } from '../../src/payments/smart-fetch.js';
+import { smartFetch402, intentMatchesProvider } from '../../src/payments/smart-fetch.js';
 import { discoverServicesWithFallback } from '../../src/registry/discover.js';
 import { fetch402 } from '../../src/payments/x402.js';
 import { secureFetch } from '../../src/payments/secure-fetch.js';
@@ -317,27 +317,8 @@ describe('smartFetch402 (standalone routing layer)', () => {
   });
 });
 
-describe('computeFeedbackValue', () => {
-  it('returns 90 for response under 200ms', () => {
-    expect(computeFeedbackValue(50)).toBe(90);
-    expect(computeFeedbackValue(199)).toBe(90);
-  });
-
-  it('returns 70 for response under 500ms', () => {
-    expect(computeFeedbackValue(200)).toBe(70);
-    expect(computeFeedbackValue(499)).toBe(70);
-  });
-
-  it('returns 50 for response under 2000ms', () => {
-    expect(computeFeedbackValue(500)).toBe(50);
-    expect(computeFeedbackValue(1999)).toBe(50);
-  });
-
-  it('returns 30 for response 2000ms or more', () => {
-    expect(computeFeedbackValue(2000)).toBe(30);
-    expect(computeFeedbackValue(10000)).toBe(30);
-  });
-});
+// Removed 2026-12-05: computeFeedbackValue tests. Automatic ratings were removed with the old opinion model
+// (a rating is now a public statement weighted by what the rater paid, never written on the caller's behalf).
 
 describe('intent-native navigation (N1 universal: catalog + non-catalog providers)', () => {
   const publicClient = createMockPublicClient();

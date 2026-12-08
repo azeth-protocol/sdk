@@ -26,62 +26,26 @@ describe('utils/errors', () => {
       expect(result!.message).toContain('already exists');
     });
 
-    it('should decode InsufficientPaymentUSD to INSUFFICIENT_PAYMENT', () => {
-      const data = encodeErrorResult({
-        abi: ReputationModuleAbi,
-        errorName: 'InsufficientPaymentUSD',
-      });
-      const err = makeViemError(data);
-      const result = decodeContractError(err);
-
-      expect(result).toBeDefined();
-      expect(result!.code).toBe('INSUFFICIENT_PAYMENT');
-      expect(result!.message).toContain('$1 USD');
+    // Replaced 2026-12-05: InsufficientPaymentUSD, SelfRatingNotAllowed, SiblingRatingNotAllowed and NotAzethAccount
+    // no longer exist (the old ReputationModule was replaced by the ratings contract). Its errors instead:
+    it('should decode ValueOutOfRange to INVALID_INPUT', () => {
+      const result = decodeContractError(makeViemError(encodeErrorResult({ abi: ReputationModuleAbi, errorName: 'ValueOutOfRange' })));
+      expect(result).toMatchObject({ code: 'INVALID_INPUT' });
+      expect(result!.message).toContain('[-100, 100]');
     });
 
-    it('should decode SelfRatingNotAllowed to INVALID_INPUT', () => {
-      const data = encodeErrorResult({
-        abi: ReputationModuleAbi,
-        errorName: 'SelfRatingNotAllowed',
-      });
-      const err = makeViemError(data);
-      const result = decodeContractError(err);
-
-      expect(result).toBeDefined();
-      expect(result!.code).toBe('INVALID_INPUT');
-      expect(result!.message).toContain('rate yourself');
+    it('should decode NoActiveRating to INVALID_INPUT', () => {
+      const result = decodeContractError(makeViemError(encodeErrorResult({ abi: ReputationModuleAbi, errorName: 'NoActiveRating' })));
+      expect(result).toMatchObject({ code: 'INVALID_INPUT' });
+      expect(result!.message).toContain('no live rating');
     });
 
-    it('should decode SiblingRatingNotAllowed to INVALID_INPUT', () => {
+    // Updated 2026-12-05: GuardianLimitExceeded was removed from PaymentAgreementModule (lean pass P5-1);
+    // pay()/agreements now revert with GuardianModule's ExecutorSpend* errors.
+    it('should decode ExecutorSpendExceedsLimit to BUDGET_EXCEEDED', () => {
       const data = encodeErrorResult({
-        abi: ReputationModuleAbi,
-        errorName: 'SiblingRatingNotAllowed',
-      });
-      const err = makeViemError(data);
-      const result = decodeContractError(err);
-
-      expect(result).toBeDefined();
-      expect(result!.code).toBe('INVALID_INPUT');
-      expect(result!.message).toContain('sibling');
-    });
-
-    it('should decode NotAzethAccount to UNAUTHORIZED', () => {
-      const data = encodeErrorResult({
-        abi: ReputationModuleAbi,
-        errorName: 'NotAzethAccount',
-      });
-      const err = makeViemError(data);
-      const result = decodeContractError(err);
-
-      expect(result).toBeDefined();
-      expect(result!.code).toBe('UNAUTHORIZED');
-      expect(result!.message).toContain('registered Azeth');
-    });
-
-    it('should decode GuardianLimitExceeded to BUDGET_EXCEEDED', () => {
-      const data = encodeErrorResult({
-        abi: PaymentAgreementModuleAbi,
-        errorName: 'GuardianLimitExceeded',
+        abi: GuardianModuleAbi,
+        errorName: 'ExecutorSpendExceedsLimit',
       });
       const err = makeViemError(data);
       const result = decodeContractError(err);
@@ -90,10 +54,11 @@ describe('utils/errors', () => {
       expect(result!.code).toBe('BUDGET_EXCEEDED');
     });
 
-    it('should decode TokenNotWhitelisted to GUARDIAN_REJECTED', () => {
+    // Updated 2026-12-05: TokenNotWhitelisted was removed (P5-1); the token rule is ExecutorSpendTokenNotAllowed.
+    it('should decode ExecutorSpendTokenNotAllowed to GUARDIAN_REJECTED', () => {
       const data = encodeErrorResult({
-        abi: PaymentAgreementModuleAbi,
-        errorName: 'TokenNotWhitelisted',
+        abi: GuardianModuleAbi,
+        errorName: 'ExecutorSpendTokenNotAllowed',
       });
       const err = makeViemError(data);
       const result = decodeContractError(err);
@@ -126,10 +91,11 @@ describe('utils/errors', () => {
       expect(result!.code).toBe('INVALID_INPUT');
     });
 
-    it('should decode OnlyOwner to UNAUTHORIZED', () => {
+    // Updated 2026-12-05: OnlyOwner was never used and is removed from IAzethAccount (P5-1).
+    it('should decode OnlyEntryPoint to UNAUTHORIZED', () => {
       const data = encodeErrorResult({
         abi: AzethAccountAbi,
-        errorName: 'OnlyOwner',
+        errorName: 'OnlyEntryPoint',
       });
       const err = makeViemError(data);
       const result = decodeContractError(err);
@@ -167,9 +133,10 @@ describe('utils/errors', () => {
     });
 
     it('should extract hex from error message as last resort', () => {
+      // Updated 2026-12-05: SelfRatingNotAllowed no longer exists; same check with the ratings contract's ValueOutOfRange
       const data = encodeErrorResult({
         abi: ReputationModuleAbi,
-        errorName: 'SelfRatingNotAllowed',
+        errorName: 'ValueOutOfRange',
       });
       const err = new Error(`execution reverted: ${data}`);
 
@@ -206,15 +173,16 @@ describe('utils/errors', () => {
     });
 
     it('should decode contract errors into specific codes', () => {
+      // Updated 2026-12-05: InsufficientPaymentUSD no longer exists; same check with ExecutorSpendExceedsMaxTx
       const data = encodeErrorResult({
-        abi: ReputationModuleAbi,
-        errorName: 'InsufficientPaymentUSD',
+        abi: GuardianModuleAbi,
+        errorName: 'ExecutorSpendExceedsMaxTx',
       });
       const err = makeViemError(data);
 
       const result = wrapContractError(err, 'REGISTRY_ERROR');
       expect(result).toBeInstanceOf(AzethError);
-      expect(result.code).toBe('INSUFFICIENT_PAYMENT');
+      expect(result.code).toBe('BUDGET_EXCEEDED');
     });
 
     it('should use fallback code for non-contract errors', () => {
@@ -248,10 +216,11 @@ describe('utils/errors', () => {
       expect(result.details?.aaErrorCode).toBe('AA24');
     });
 
+    // Updated 2026-12-05: DeploymentFailed was unreachable and is removed from AzethFactory (P5-1).
     it('should map deployment errors to CONTRACT_ERROR', () => {
       const data = encodeErrorResult({
         abi: AzethFactoryAbi,
-        errorName: 'DeploymentFailed',
+        errorName: 'FailedDeployment',
       });
       const err = makeViemError(data);
       const result = decodeContractError(err);

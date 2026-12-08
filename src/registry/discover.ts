@@ -14,7 +14,7 @@ import { secureFetch } from '../payments/secure-fetch.js';
 
 /** Discover services from the Azeth server's trust registry index.
  *
- *  MEDIUM-8 (Audit): Results are fetched from the server's in-memory index, NOT verified
+ *  MEDIUM-8 (internal review): Results are fetched from the server's in-memory index, NOT verified
  *  on-chain. The server could return stale, incomplete, or manipulated entries. For security-
  *  critical decisions (e.g., routing payments or trusting a service endpoint), callers SHOULD
  *  verify the returned entries against the on-chain ERC-8004 Identity Registry before trusting
@@ -32,6 +32,8 @@ export async function discoverServices(
   if (params.entityType) queryParams.set('entityType', params.entityType);
   if (params.minReputation !== undefined) queryParams.set('minReputation', params.minReputation.toString());
   if (params.sortByReputation) queryParams.set('sortByReputation', 'true');
+  // The reader whose own view ranks the sellers (rule rep-v2.1); without it there is no score
+  if (params.buyer) queryParams.set('buyer', params.buyer);
   queryParams.set('limit', limit.toString());
   if (params.offset !== undefined) queryParams.set('offset', params.offset.toString());
 
