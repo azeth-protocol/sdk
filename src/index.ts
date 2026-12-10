@@ -265,7 +265,7 @@ export {
 } from './utils/operation.js';
 
 // Paymaster (gas sponsorship)
-export { type PaymasterPolicy, type PaymasterMiddleware } from './utils/paymaster.js';
+export { type PaymasterPolicy, type PaymasterMiddleware, createCirclePaymasterMiddleware } from './utils/paymaster.js';
 
 // ERC-7579 execution encoding (single call only: the account executes no batches)
 export { encodeSimpleSingle, encodeSingleExecution } from './utils/execution.js';

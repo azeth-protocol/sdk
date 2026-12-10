@@ -10,7 +10,7 @@ import {
   stringToHex,
   keccak256,
 } from 'viem';
-import { AzethError, formatTokenAmount, PRE_SETTLED_EXTENSION_KEY, type X402PaymentRequirement, TOKENS } from '@azeth/common';
+import { AzethError, formatTokenAmount, PRE_SETTLED_EXTENSION_KEY, type X402PaymentRequirement, TOKENS, EURC } from '@azeth/common';
 import { withRetry } from '../utils/retry.js';
 import { secureFetch, type SecureFetchGuard } from './secure-fetch.js';
 import type { SlotPayment, SlotPaymentRequest } from './slots.js';
@@ -76,6 +76,15 @@ const KNOWN_USDC: Record<number, { address: string; name: string; version: strin
   ] as const)
     .filter(([, address]) => typeof address === 'string')
     .map(([id, address, name]) => [id, { address: (address as string).toLowerCase(), name, version: '2' }]),
+);
+
+/** EURC per chain ID. Reserved payment slots accept it next to the chain's USDC: the same EIP-3009 token
+ *  code with 6 decimals. The account must allow the token (needs the guardian) and the limits contract must
+ *  have a price for it; a slot is counted against the dollar limits at that price. */
+const KNOWN_EURC: Record<number, string> = Object.fromEntries(
+  ([[5042002, EURC.arcTestnet]] as const)
+    .filter(([, address]) => typeof address === 'string')
+    .map(([id, address]) => [id, (address as string).toLowerCase()]),
 );
 
 /** Default maximum payment amount: 10 USDC (6 decimals) */
@@ -167,6 +176,8 @@ export interface Fetch402Result {
   /** Whether on-chain settlement was verified after payment.
    *  True if the server returned an X-Payment-Tx header and the tx receipt shows success. */
   settlementVerified: boolean;
+  /** Token the payment was made in, when it is not the chain's USDC (reserved-slot payments in EURC). */
+  asset?: `0x${string}`;
   /** How access was obtained.
    *  - 'x402': Standard x402 payment flow (ERC-3009 authorization signed and submitted)
    *  - 'smart-account': Payment via smart account UserOp (guardian guardrails enforced)
@@ -720,10 +731,12 @@ async function attemptSlotPayment(
 
   const chainId = publicClient.chain?.id;
   const known = chainId !== undefined ? KNOWN_USDC[chainId] : undefined;
-  if (!known || typeof requirement.asset !== 'string' || requirement.asset.toLowerCase() !== known.address) {
+  const askedAsset = typeof requirement.asset === 'string' ? requirement.asset.toLowerCase() : undefined;
+  const isEurc = chainId !== undefined && askedAsset !== undefined && askedAsset === KNOWN_EURC[chainId];
+  if (!known || askedAsset === undefined || (askedAsset !== known.address && !isEurc)) {
     throw fail(
-      'The seller asks for an asset that reserved payment slots do not support on this chain (only the chain\'s USDC, '
-      + 'an EIP-3009 dollar token). No payment was made.',
+      'The seller asks for an asset that reserved payment slots do not support on this chain (only the chain\'s USDC '
+      + 'and, where the tools know it, EURC: EIP-3009 tokens). No payment was made.',
       { asset: requirement.asset, chainId },
     );
   }
@@ -793,6 +806,7 @@ async function attemptSlotPayment(
   await slotPayer.settled(token, purchaseKey, result.txHash);
   return {
     ...result,
+    ...(isEurc ? { asset: token } : {}),
     slot: slot.reused
       ? { ...slot, note: 'This was a retry: the same signed payment as an earlier attempt was re-sent. It can settle at most once.' }
       : slot,

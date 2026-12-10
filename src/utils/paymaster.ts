@@ -1,4 +1,4 @@
-import { http } from 'viem';
+import { http, parseAbi, type Chain, type PublicClient, type Transport } from 'viem';
 import { entryPoint07Address } from 'viem/account-abstraction';
 import { createPimlicoClient } from 'permissionless/clients/pimlico';
 import { redactUrlsInText } from './bundler.js';
@@ -154,5 +154,45 @@ export function createPaymasterMiddleware(
         return {} as GetPaymasterStubDataReturnType;
       }
     },
+  };
+}
+
+const circlePaymasterAbi = parseAbi(['function additionalGasCharge() view returns (uint32)']);
+
+/** Verification gas given to Circle Paymaster: it reads its price feed and pulls the prefund in USDC. */
+export const CIRCLE_PAYMASTER_VERIFICATION_GAS = 200_000n;
+/** Gas added to the paymaster's own minimum (`additionalGasCharge`) for its post-operation refund. */
+export const CIRCLE_PAYMASTER_POST_OP_MARGIN = 15_000n;
+
+/** Paymaster middleware for Circle Paymaster (EntryPoint v0.7): the gas fee is taken in USDC from the
+ *  account by `transferFrom`, and the unused part is refunded after the operation.
+ *
+ *  No permit is sent (an Azeth account confirms no permit signatures): the account must have approved
+ *  the paymaster for USDC on-chain beforehand (`AzethKit.approveUsdcGas`). That approval counts against
+ *  the account's limits when it is granted, and the paymaster must be an allowed spender of the account.
+ *
+ *  @param publicClient - Client of the chain the paymaster is on
+ *  @param paymaster - Circle Paymaster address (`CIRCLE_PAYMASTER_V07` in `@azeth/common`)
+ */
+export function createCirclePaymasterMiddleware(
+  publicClient: PublicClient<Transport, Chain>,
+  paymaster: `0x${string}`,
+): PaymasterMiddleware {
+  let postOpGasLimit: bigint | undefined;
+  const fields = async () => {
+    postOpGasLimit ??= BigInt(await publicClient.readContract({
+      address: paymaster, abi: circlePaymasterAbi, functionName: 'additionalGasCharge',
+    })) + CIRCLE_PAYMASTER_POST_OP_MARGIN;
+    return {
+      paymaster,
+      // Empty data: no permit. The paymaster then only calls transferFrom(account, paymaster, prefund).
+      paymasterData: '0x' as const,
+      paymasterVerificationGasLimit: CIRCLE_PAYMASTER_VERIFICATION_GAS,
+      paymasterPostOpGasLimit: postOpGasLimit,
+    };
+  };
+  return {
+    getPaymasterData: async () => await fields() as GetPaymasterDataReturnType,
+    getPaymasterStubData: async () => await fields() as GetPaymasterStubDataReturnType,
   };
 }

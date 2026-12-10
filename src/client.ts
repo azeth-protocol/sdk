@@ -23,6 +23,7 @@ import {
   formatTokenAmount,
   SUPPORTED_CHAINS,
   TOKENS,
+  CIRCLE_PAYMASTER_V07,
   arcTestnetChain,
   classifyProtection,
   defaultSpendingLimitsUSD,
@@ -142,6 +143,11 @@ export interface AzethKitConfig {
    *  Defense-in-depth layer on top of the paymaster's server-side policies.
    *  Only applies when a paymaster is configured. */
   paymasterPolicy?: PaymasterPolicy;
+  /** Pay the gas fee of every operation in USDC through Circle Paymaster (EntryPoint v0.7; Base and Base
+   *  Sepolia). The account must first allow the paymaster as a spender (`setProtocolWhitelist`, needs the
+   *  guardian) and approve it for USDC (`approveUsdcGas`); that approval counts against the limits when
+   *  granted. Creating the client fails on a chain without this paymaster. */
+  gasInUsdc?: boolean;
   /** Override contract addresses (merged with chain defaults) */
   contractAddresses?: Partial<AzethContractAddresses>;
   /** XMTP messaging configuration (optional — messaging lazy-initializes on first use) */
@@ -284,6 +290,8 @@ export class AzethKit {
   private readonly _paymasterUrl: string | undefined;
   /** Client-side paymaster sponsorship policy */
   private readonly _paymasterPolicy: PaymasterPolicy | undefined;
+  /** Circle Paymaster of this chain when operations pay their gas fee in USDC (config `gasInUsdc`). */
+  private _circlePaymaster: `0x${string}` | undefined;
   /** Guardian co-signing key — used for address derivation and optional auto-signing */
   private readonly _guardianKey: `0x${string}` | undefined;
   /** When true, auto-append guardian co-signature to every UserOp */
@@ -388,7 +396,15 @@ export class AzethKit {
       }
     }
 
-    return new AzethKit(
+    const circlePaymaster = config.gasInUsdc ? CIRCLE_PAYMASTER_V07[config.chain] : undefined;
+    if (config.gasInUsdc && !circlePaymaster) {
+      throw new AzethError(
+        `Gas in USDC is not available on ${config.chain}: Circle Paymaster for EntryPoint v0.7 exists on Base and Base Sepolia only.`,
+        'INVALID_INPUT', { field: 'gasInUsdc', chain: config.chain },
+      );
+    }
+
+    const kit = new AzethKit(
       account.address,
       config.chain,
       addresses,
@@ -406,6 +422,8 @@ export class AzethKit {
       config.slotStore ?? (config.slotStoreDir ? new FileSlotStore(config.slotStoreDir) : undefined),
       config.guardianRequestStore ?? (config.guardianRequestDir ? new FileGuardianRequestStore(config.guardianRequestDir) : undefined),
     );
+    kit._circlePaymaster = circlePaymaster;
+    return kit;
   }
 
   // ──────────────────────────────────────────────
@@ -842,6 +860,64 @@ export class AzethKit {
     const resolvedAccount = account ?? await this.resolveSmartAccount();
     const smartAccountClient = await this._getSmartAccountClient(resolvedAccount);
     return setProtocolWhitelistFn(smartAccountClient, this.addresses, protocol, allowed);
+  }
+
+  /** Approve Circle Paymaster to take up to `amount` USDC (6 decimals) from the account for gas fees.
+   *
+   *  The paymaster must be an allowed spender of the account first (`setProtocolWhitelist`, needs the
+   *  guardian). The approval counts in full against the per-payment cap and the 24-hour limit when it is
+   *  granted. This operation itself does not pay its gas in USDC.
+   *
+   *  @param amount - Allowance in USDC base units (replaces the current allowance)
+   *  @param account - Optional: specific smart account (defaults to first)
+   *  @returns Transaction hash
+   */
+  async approveUsdcGas(amount: bigint, account?: `0x${string}`): Promise<`0x${string}`> {
+    this._requireNotDestroyed();
+    const paymaster = this._requireCirclePaymaster();
+    const resolvedAccount = account ?? await this.resolveSmartAccount();
+    // A client that does not use the USDC paymaster: the first approval cannot be paid from an allowance.
+    const client = await createAzethSmartAccountClient({
+      publicClient: this.publicClient,
+      walletClient: this.walletClient,
+      smartAccountAddress: resolvedAccount,
+      bundlerUrl: this._bundlerUrl,
+      paymasterUrl: this._paymasterUrl,
+      paymasterPolicy: this._paymasterPolicy,
+      serverUrl: this.serverUrl,
+      guardianModule: this.addresses.guardianModule || undefined,
+    });
+    return client.sendTransaction({
+      to: TOKENS[this.chainName].USDC,
+      value: 0n,
+      data: encodeFunctionData({ abi: erc20Abi, functionName: 'approve', args: [paymaster, amount] }),
+    });
+  }
+
+  /** What Circle Paymaster may still take from the account for gas fees: its USDC allowance (base units)
+   *  and the paymaster's address on this chain.
+   *
+   *  @param account - Optional: specific smart account (defaults to first)
+   */
+  async getUsdcGasAllowance(account?: `0x${string}`): Promise<{ paymaster: `0x${string}`; allowance: bigint }> {
+    this._requireNotDestroyed();
+    const paymaster = this._requireCirclePaymaster();
+    const resolvedAccount = account ?? await this.resolveSmartAccount();
+    const allowance = await this.publicClient.readContract({
+      address: TOKENS[this.chainName].USDC, abi: erc20Abi, functionName: 'allowance', args: [resolvedAccount, paymaster],
+    });
+    return { paymaster, allowance };
+  }
+
+  private _requireCirclePaymaster(): `0x${string}` {
+    const paymaster = CIRCLE_PAYMASTER_V07[this.chainName];
+    if (!paymaster) {
+      throw new AzethError(
+        `Circle Paymaster for EntryPoint v0.7 does not exist on ${this.chainName} (Base and Base Sepolia only).`,
+        'INVALID_INPUT', { chain: this.chainName },
+      );
+    }
+    return paymaster;
   }
 
   // ──────────────────────────────────────────────
@@ -1932,6 +2008,7 @@ export class AzethKit {
       bundlerUrl: this._bundlerUrl,
       paymasterUrl: this._paymasterUrl,
       paymasterPolicy: this._paymasterPolicy,
+      circlePaymaster: this._circlePaymaster,
       guardianKey,
       selfGuardianCosign,
       // Pass serverUrl so the bundler URL resolution can fall back to the
@@ -1969,6 +2046,7 @@ export class AzethKit {
       bundlerUrl: this._bundlerUrl,
       paymasterUrl: this._paymasterUrl,
       paymasterPolicy: this._paymasterPolicy,
+      circlePaymaster: this._circlePaymaster,
       serverUrl: this.serverUrl,
       guardianModule: this.addresses.guardianModule || undefined,
       externalGuardianCosign: true,

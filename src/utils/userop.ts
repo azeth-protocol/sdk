@@ -56,7 +56,7 @@ import {
   preflightOperation,
   type OperationCall,
 } from './operation.js';
-import { createPaymasterMiddleware, type PaymasterPolicy } from './paymaster.js';
+import { createPaymasterMiddleware, createCirclePaymasterMiddleware, type PaymasterPolicy } from './paymaster.js';
 
 /** SmartAccountClient type with concrete SmartAccount (not `SmartAccount | undefined`).
  *  This ensures sendTransaction() doesn't require explicit `account` parameter. */
@@ -77,6 +77,10 @@ export interface SmartAccountClientConfig {
   /** Client-side sponsorship policy for paymaster gas sponsorship.
    *  Only applies when paymasterUrl is configured. */
   paymasterPolicy?: PaymasterPolicy;
+  /** Circle Paymaster address: when set, every operation of this client pays its gas fee in USDC through
+   *  it (takes precedence over `paymasterUrl`; no fallback to another way of paying). The account must
+   *  have approved the paymaster for USDC beforehand. */
+  circlePaymaster?: `0x${string}`;
   /** Optional guardian co-signing key. When set, every UserOperation gets the
    *  130-byte co-signed form (owner 65 bytes over the co-signed digest + guardian
    *  65 bytes over the userOpHash), enabling operations above the standard limits. */
@@ -574,7 +578,9 @@ export async function createAzethSmartAccountClient(
   // Wire paymaster middleware when URL is available.
   // The middleware handles graceful fallback: if the paymaster rejects or is
   // unreachable, the UserOp falls back to self-paid gas (no crash).
-  if (resolvedPaymasterUrl) {
+  if (config.circlePaymaster) {
+    clientConfig.paymaster = createCirclePaymasterMiddleware(publicClient, config.circlePaymaster);
+  } else if (resolvedPaymasterUrl) {
     clientConfig.paymaster = createPaymasterMiddleware(resolvedPaymasterUrl, paymasterPolicy);
   }
 
